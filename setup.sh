@@ -76,6 +76,7 @@ wait_for_service() {
 
 wait_for_service "Gluetun"     "http://localhost:8080" 45
 wait_for_service "Radarr"      "http://localhost:7878" 30
+wait_for_service "Sonarr"      "http://localhost:8989" 30
 wait_for_service "Prowlarr"    "http://localhost:9696" 30
 wait_for_service "Jellyfin"    "http://localhost:8096" 30
 
@@ -103,15 +104,17 @@ if [ -z "$QB_COOKIE" ]; then
 fi
 
 if [ -n "$QB_COOKIE" ]; then
-    # Set permanent password and preferences
+    # Set permanent password, download path, and disable seeding (ratio=0)
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
-        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true}" >/dev/null
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true}" >/dev/null
 
-    # Create radarr category — downloads go directly to /movies (no separate downloads folder)
+    # Create categories — downloads go directly to media folders
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
         -d "category=radarr&savePath=/movies" >/dev/null 2>&1 || true
+    curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
+        -d "category=sonarr&savePath=/tv/incoming" >/dev/null 2>&1 || true
 
-    log "qBittorrent configured (password: $MEDIA_PASS)"
+    log "qBittorrent configured (password: $MEDIA_PASS, no seeding)"
 else
     err "Could not log into qBittorrent"
 fi
@@ -120,33 +123,53 @@ fi
 # 2. Get API keys
 # ─────────────────────────────────────────────
 RADARR_KEY=$(docker exec radarr cat /config/config.xml 2>/dev/null | sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p')
+SONARR_KEY=$(docker exec sonarr cat /config/config.xml 2>/dev/null | sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p')
 PROWLARR_KEY=$(docker exec prowlarr cat /config/config.xml 2>/dev/null | sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p')
 
 if [ -z "$RADARR_KEY" ]; then err "Could not get Radarr API key"; exit 1; fi
+if [ -z "$SONARR_KEY" ]; then err "Could not get Sonarr API key"; exit 1; fi
 if [ -z "$PROWLARR_KEY" ]; then err "Could not get Prowlarr API key"; exit 1; fi
 
 log "Radarr API key:  $RADARR_KEY"
+log "Sonarr API key:  $SONARR_KEY"
 log "Prowlarr API key: $PROWLARR_KEY"
 
-# Verify Radarr API is actually responding (not just the web UI)
-info "Waiting for Radarr API..."
-for _try in $(seq 1 20); do
-    API_OK=$(curl -sf http://localhost:7878/api/v3/system/status -H "X-Api-Key: $RADARR_KEY" -o /dev/null -w "%{http_code}" 2>/dev/null || true)
-    [ "$API_OK" = "200" ] && break
-    sleep 3
+# Verify APIs are actually responding
+for SVC_NAME in "Radarr:7878:$RADARR_KEY" "Sonarr:8989:$SONARR_KEY"; do
+    SVC=$(echo "$SVC_NAME" | cut -d: -f1)
+    PORT=$(echo "$SVC_NAME" | cut -d: -f2)
+    KEY=$(echo "$SVC_NAME" | cut -d: -f3-)
+    info "Waiting for $SVC API..."
+    for _try in $(seq 1 20); do
+        API_OK=$(curl -sf "http://localhost:$PORT/api/v3/system/status" -H "X-Api-Key: $KEY" -o /dev/null -w "%{http_code}" 2>/dev/null || true)
+        [ "$API_OK" = "200" ] && break
+        sleep 3
+    done
+    [ "$API_OK" = "200" ] && log "$SVC API ready" || err "$SVC API not responding"
 done
-if [ "$API_OK" = "200" ]; then
-    log "Radarr API ready"
-else
-    err "Radarr API not responding (HTTP $API_OK)"
-fi
 
-# Update .env with current Radarr API key (always sync to running instance)
-if grep -q "^RADARR_API_KEY=" "$SCRIPT_DIR/.env" 2>/dev/null; then
-    sed -i.bak "s/^RADARR_API_KEY=.*/RADARR_API_KEY=$RADARR_KEY/" "$SCRIPT_DIR/.env"
+# Update .env with current API keys (always sync to running instance)
+for KV in "RADARR_API_KEY=$RADARR_KEY" "SONARR_API_KEY=$SONARR_KEY"; do
+    KEY_NAME="${KV%%=*}"
+    KEY_VAL="${KV#*=}"
+    if grep -q "^$KEY_NAME=" "$SCRIPT_DIR/.env" 2>/dev/null; then
+        sed -i.bak "s/^$KEY_NAME=.*/$KEY_NAME=$KEY_VAL/" "$SCRIPT_DIR/.env"
+        rm -f "$SCRIPT_DIR/.env.bak"
+    else
+        echo "$KEY_NAME=$KEY_VAL" >> "$SCRIPT_DIR/.env"
+    fi
+done
+log "Updated .env with API keys"
+
+# Detect and save local IP for service URLs in notifications
+DETECTED_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
+if grep -q "^LOCAL_IP=" "$SCRIPT_DIR/.env" 2>/dev/null; then
+    sed -i.bak "s/^LOCAL_IP=.*/LOCAL_IP=$DETECTED_IP/" "$SCRIPT_DIR/.env"
     rm -f "$SCRIPT_DIR/.env.bak"
-    log "Updated .env with Radarr API key"
+else
+    echo "LOCAL_IP=$DETECTED_IP" >> "$SCRIPT_DIR/.env"
 fi
+log "Local IP: $DETECTED_IP"
 
 # ─────────────────────────────────────────────
 # 3. Radarr — Root folder + Download Client
@@ -209,11 +232,28 @@ fi
 # ─────────────────────────────────────────────
 # 4. Radarr — Enable movie renaming
 # ─────────────────────────────────────────────
-curl -s -X PUT http://localhost:7878/api/v3/config/naming \
-    -H "X-Api-Key: $RADARR_KEY" \
-    -H "Content-Type: application/json" \
-    -d '{"renameMovies": true, "id": 1}' >/dev/null
-log "Radarr → movie renaming enabled"
+curl -s http://localhost:7878/api/v3/config/naming \
+    -H "X-Api-Key: $RADARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['renameMovies'] = False
+print(json.dumps(d))
+" | curl -s -X PUT http://localhost:7878/api/v3/config/naming \
+    -H "X-Api-Key: $RADARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+log "Radarr → movie renaming disabled (Jellyfin uses metadata for display names)"
+
+# Disable hardlinks (avoids duplicate files since download + movie folder are the same)
+# Enable delete empty folders after import
+curl -s http://localhost:7878/api/v3/config/mediamanagement \
+    -H "X-Api-Key: $RADARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['copyUsingHardlinks'] = False
+d['deleteEmptyFolders'] = True
+print(json.dumps(d))
+" | curl -s -X PUT http://localhost:7878/api/v3/config/mediamanagement \
+    -H "X-Api-Key: $RADARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+log "Radarr → hardlinks disabled, empty folder cleanup enabled"
 
 # ─────────────────────────────────────────────
 # 4b. Radarr — Custom format: prefer 5.1/Atmos/DTS-HD audio
@@ -397,36 +437,182 @@ else
     warn "  Get your chat ID: message @userinfobot on Telegram"
 fi
 
+# =============================================================================
+# SONARR CONFIGURATION
+# =============================================================================
+echo ""
+info "Configuring Sonarr..."
+
+# Root folder
+EXISTING_RF_S=$(curl -s http://localhost:8989/api/v3/rootfolder \
+    -H "X-Api-Key: $SONARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+if [ "$EXISTING_RF_S" = "0" ]; then
+    curl -s -X POST http://localhost:8989/api/v3/rootfolder \
+        -H "X-Api-Key: $SONARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d '{"path": "/tv"}' >/dev/null
+    log "Sonarr → root folder /tv added"
+else
+    log "Sonarr → root folder already configured (skipped)"
+fi
+
+# Download client (qBittorrent)
+EXISTING_DC_S=$(curl -s http://localhost:8989/api/v3/downloadclient \
+    -H "X-Api-Key: $SONARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+if [ "$EXISTING_DC_S" = "0" ]; then
+    curl -s -X POST http://localhost:8989/api/v3/downloadclient \
+        -H "X-Api-Key: $SONARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"enable\": true,
+            \"protocol\": \"torrent\",
+            \"priority\": 1,
+            \"removeCompletedDownloads\": true,
+            \"removeFailedDownloads\": true,
+            \"name\": \"qBittorrent\",
+            \"implementation\": \"QBittorrent\",
+            \"configContract\": \"QBittorrentSettings\",
+            \"fields\": [
+                {\"name\": \"host\", \"value\": \"gluetun\"},
+                {\"name\": \"port\", \"value\": 8080},
+                {\"name\": \"useSsl\", \"value\": false},
+                {\"name\": \"urlBase\"},
+                {\"name\": \"username\", \"value\": \"admin\"},
+                {\"name\": \"password\", \"value\": \"$MEDIA_PASS\"},
+                {\"name\": \"tvCategory\", \"value\": \"sonarr\"},
+                {\"name\": \"tvImportedCategory\"},
+                {\"name\": \"recentTvPriority\", \"value\": 0},
+                {\"name\": \"olderTvPriority\", \"value\": 0},
+                {\"name\": \"initialState\", \"value\": 0},
+                {\"name\": \"sequentialOrder\", \"value\": true},
+                {\"name\": \"firstAndLast\", \"value\": true},
+                {\"name\": \"contentLayout\", \"value\": 0}
+            ]
+        }" >/dev/null
+    log "Sonarr → qBittorrent download client added"
+else
+    log "Sonarr → download client already configured (skipped)"
+fi
+
+# Disable renaming (same as Radarr — avoid interrupting streams)
+curl -s http://localhost:8989/api/v3/config/naming \
+    -H "X-Api-Key: $SONARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['renameEpisodes'] = False
+print(json.dumps(d))
+" | curl -s -X PUT http://localhost:8989/api/v3/config/naming \
+    -H "X-Api-Key: $SONARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+log "Sonarr → episode renaming disabled"
+
+# Disable hardlinks
+curl -s http://localhost:8989/api/v3/config/mediamanagement \
+    -H "X-Api-Key: $SONARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['copyUsingHardlinks'] = False
+d['deleteEmptyFolders'] = True
+print(json.dumps(d))
+" | curl -s -X PUT http://localhost:8989/api/v3/config/mediamanagement \
+    -H "X-Api-Key: $SONARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+log "Sonarr → hardlinks disabled"
+
+# RSS sync interval
+curl -s -X PUT http://localhost:8989/api/v3/config/indexer \
+    -H "X-Api-Key: $SONARR_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"rssSyncInterval": 360, "id": 1}' >/dev/null
+log "Sonarr → RSS sync interval set to 360 min"
+
+# Login credentials
+SONARR_AUTH=$(curl -s "http://localhost:8989/api/v3/config/host" -H "X-Api-Key: $SONARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
+if [ "$SONARR_AUTH" = "none" ]; then
+    curl -s "http://localhost:8989/api/v3/config/host" -H "X-Api-Key: $SONARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['authenticationMethod'] = 'forms'
+d['username'] = '$MEDIA_USER'
+d['password'] = '$MEDIA_PASS'
+d['passwordConfirmation'] = '$MEDIA_PASS'
+print(json.dumps(d))
+" | curl -s -X PUT "http://localhost:8989/api/v3/config/host" \
+        -H "X-Api-Key: $SONARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+    log "Sonarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+else
+    log "Sonarr → login already configured (skipped)"
+fi
+
+# Telegram notifications
+if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+    EXISTING_NOTIF_S=$(curl -s http://localhost:8989/api/v3/notification \
+        -H "X-Api-Key: $SONARR_KEY" | python3 -c "
+import sys,json
+print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'Telegram']))
+" 2>/dev/null)
+    if [ "$EXISTING_NOTIF_S" = "0" ]; then
+        curl -s -X POST http://localhost:8989/api/v3/notification \
+            -H "X-Api-Key: $SONARR_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+                \"name\": \"Telegram\",
+                \"implementation\": \"Telegram\",
+                \"configContract\": \"TelegramSettings\",
+                \"onGrab\": true,
+                \"onDownload\": true,
+                \"onUpgrade\": true,
+                \"onHealthIssue\": true,
+                \"fields\": [
+                    {\"name\": \"botToken\", \"value\": \"$TELEGRAM_BOT_TOKEN\"},
+                    {\"name\": \"chatId\", \"value\": \"$TELEGRAM_CHAT_ID\"},
+                    {\"name\": \"topicId\"},
+                    {\"name\": \"sendSilently\", \"value\": false},
+                    {\"name\": \"includeAppNameInTitle\", \"value\": true},
+                    {\"name\": \"includeInstanceNameInTitle\", \"value\": false},
+                    {\"name\": \"metadataLinks\", \"value\": []}
+                ]
+            }" >/dev/null
+        log "Sonarr → Telegram notifications enabled"
+    else
+        log "Sonarr → Telegram notification already exists (skipped)"
+    fi
+fi
+
 # ─────────────────────────────────────────────
-# 7. Prowlarr — Connect to Radarr
+# 7. Prowlarr — Connect to Radarr + Sonarr
 # ─────────────────────────────────────────────
 echo ""
 info "Configuring Prowlarr..."
 
-EXISTING_APPS=$(curl -s http://localhost:9696/api/v1/applications \
-    -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+CONNECTED_APPS=$(curl -s http://localhost:9696/api/v1/applications \
+    -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(' '.join(a['name'] for a in json.load(sys.stdin)))" 2>/dev/null || true)
 
-if [ "$EXISTING_APPS" = "0" ]; then
+add_prowlarr_app() {
+    local name="$1" impl="$2" contract="$3" url="$4" key="$5" cats="$6"
+    if echo "$CONNECTED_APPS" | grep -q "$name"; then
+        log "Prowlarr → $name already connected (skipped)"
+        return
+    fi
     curl -s -X POST http://localhost:9696/api/v1/applications \
         -H "X-Api-Key: $PROWLARR_KEY" \
         -H "Content-Type: application/json" \
         -d "{
-            \"name\": \"Radarr\",
+            \"name\": \"$name\",
             \"syncLevel\": \"fullSync\",
-            \"implementation\": \"Radarr\",
-            \"configContract\": \"RadarrSettings\",
+            \"implementation\": \"$impl\",
+            \"configContract\": \"${contract}Settings\",
             \"fields\": [
                 {\"name\": \"prowlarrUrl\", \"value\": \"http://prowlarr:9696\"},
-                {\"name\": \"baseUrl\", \"value\": \"http://radarr:7878\"},
-                {\"name\": \"apiKey\", \"value\": \"$RADARR_KEY\"},
-                {\"name\": \"syncCategories\", \"value\": [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090]},
+                {\"name\": \"baseUrl\", \"value\": \"$url\"},
+                {\"name\": \"apiKey\", \"value\": \"$key\"},
+                {\"name\": \"syncCategories\", \"value\": $cats},
                 {\"name\": \"syncRejectBlocklistedTorrentHashesWhileGrabbing\", \"value\": false}
             ]
         }" >/dev/null
-    log "Prowlarr → Radarr app connection added (indexers will auto-sync)"
-else
-    log "Prowlarr → Radarr already connected (skipped)"
-fi
+    log "Prowlarr → $name connected (indexers will auto-sync)"
+}
+
+add_prowlarr_app "Radarr" "Radarr" "Radarr" "http://radarr:7878" "$RADARR_KEY" "[2000,2010,2020,2030,2040,2045,2050,2060,2070,2080,2090]"
+add_prowlarr_app "Sonarr" "Sonarr" "Sonarr" "http://sonarr:8989" "$SONARR_KEY" "[5000,5010,5020,5030,5040,5045,5050,5060,5070,5080,5090]"
 
 # ─────────────────────────────────────────────
 # 7a. Prowlarr — Set login credentials
@@ -599,6 +785,18 @@ if [ "$JELLYFIN_SETUP" = "False" ]; then
                 }
             }' >/dev/null
         log "Jellyfin → Movies library added (/media/movies)"
+
+        # Add TV Shows library
+        curl -s -X POST "http://localhost:8096/Library/VirtualFolders?name=TV+Shows&collectionType=tvshows&refreshLibrary=false" \
+            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\", Token=\"$JF_TOKEN\"" \
+            -H "Content-Type: application/json" \
+            -d '{
+                "LibraryOptions": {
+                    "EnableRealtimeMonitor": true,
+                    "PathInfos": [{"Path": "/media/tv"}]
+                }
+            }' >/dev/null
+        log "Jellyfin → TV Shows library added (/media/tv)"
     else
         warn "Jellyfin → could not authenticate to add library (add manually at :8096)"
     fi
@@ -635,15 +833,17 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
             "commands": [
                 {"command": "start", "description": "Register with the bot"},
                 {"command": "movie", "description": "Search and add a movie"},
+                {"command": "series", "description": "Search and add a TV show"},
                 {"command": "help", "description": "Show available commands"}
             ]
         }' >/dev/null 2>&1
+    LOCAL_IP_DESC=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "NAS-IP")
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
         -H "Content-Type: application/json" \
-        -d "{\"description\": \"Movie download bot. Send /start $MEDIA_PASS to register, then /movie to search and add movies.\"}" >/dev/null 2>&1
+        -d "{\"description\": \"Media download bot.\n\nSend /start $MEDIA_PASS to register.\n/movie — add a movie\n/series — add a TV show\n\nServices:\n- Jellyfin: http://${LOCAL_IP_DESC}:8096\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
         -H "Content-Type: application/json" \
-        -d '{"short_description": "Search, download, and stream movies"}' >/dev/null 2>&1
+        -d "{\"short_description\": \"Movies & TV. Jellyfin ${LOCAL_IP_DESC}:8096 | Radarr :7878 | Sonarr :8989 | qBit :8080\"}" >/dev/null 2>&1
     log "Telegram bot commands registered"
 
     # Send startup message
@@ -654,11 +854,13 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         MSG="🎬 <b>Media Stack is ready!</b>\n\n"
         MSG="${MSG}<b>Commands:</b>\n"
         MSG="${MSG}/movie — search and add a movie\n"
+        MSG="${MSG}/series — search and add a TV show\n"
         MSG="${MSG}/help — show commands\n\n"
         MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
         MSG="${MSG}<b>Services:</b>\n"
         MSG="${MSG}• Jellyfin: http://${LOCAL_IP}:8096\n"
         MSG="${MSG}• Radarr: http://${LOCAL_IP}:7878\n"
+        MSG="${MSG}• Sonarr: http://${LOCAL_IP}:8989\n"
         MSG="${MSG}• qBittorrent: http://${LOCAL_IP}:8080\n"
         MSG="${MSG}• Prowlarr: http://${LOCAL_IP}:9696\n\n"
         MSG="${MSG}<b>Tip:</b> Register first with /start ${MEDIA_PASS}"

@@ -15,6 +15,7 @@ QB_PASS = os.environ.get("QB_PASS", "mediastack2026")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
+LOCAL_IP = os.environ.get("LOCAL_IP", "localhost")
 
 # Track per torrent: milestones sent + first-seen timestamp
 torrents_state = {}  # hash -> {"milestones": set(), "first_seen": float}
@@ -124,7 +125,12 @@ def check_milestones():
                 f"📥 <b>Download started</b>\n\n"
                 f"🎬 {name}\n"
                 f"💾 {size}\n\n"
-                f"You can start watching on Jellyfin once enough has downloaded.")
+                f"You can start watching on Jellyfin once enough has downloaded.\n\n"
+                f"<b>Services:</b>\n"
+                f"• Jellyfin: http://{LOCAL_IP}:8096\n"
+                f"• Radarr: http://{LOCAL_IP}:7878\n"
+                f"• qBittorrent: http://{LOCAL_IP}:8080\n"
+                f"• Prowlarr: http://{LOCAL_IP}:9696")
             log.info(f"Notified: started — {name}")
 
         # ── 5% — ready to stream

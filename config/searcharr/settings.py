@@ -13,11 +13,11 @@ searcharr_users_command_aliases = ["users"]
 # --- Telegram ---
 tgram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
-# --- Sonarr (disabled) ---
-sonarr_enabled = False
-sonarr_url = ""
-sonarr_api_key = ""
-sonarr_quality_profile_id = []
+# --- Sonarr ---
+sonarr_enabled = True
+sonarr_url = os.environ.get("SONARR_URL", "http://sonarr:8989")
+sonarr_api_key = os.environ.get("SONARR_API_KEY", "")
+sonarr_quality_profile_id = [4]
 sonarr_add_monitored = True
 sonarr_search_on_add = True
 sonarr_tag_with_username = True

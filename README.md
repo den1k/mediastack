@@ -29,10 +29,11 @@ You (Telegram)
 |---------|-------------|------|
 | **Gluetun** | VPN gateway with kill-switch (WireGuard/Surfshark). Only qBittorrent routes through it. | — |
 | **qBittorrent** | Torrent client. Sequential download + first/last piece priority so you can stream while downloading. | 8080 |
-| **Radarr** | Movie manager. Monitors wanted movies, searches indexers every 6 hours, sends downloads to qBittorrent, renames completed files in-place. HD-1080p quality profile with 5.1/Atmos audio preference. | 7878 |
-| **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr. | 9696 |
-| **Jellyfin** | Media server for streaming. Movies are playable while still downloading (sequential download). Direct play preferred, optional Intel Quick Sync transcoding. | 8096 |
-| **Searcharr** | Telegram bot for movie search. Rich results with poster images. `/movie <title>` to search, tap to add. | — |
+| **Radarr** | Movie manager. Monitors wanted movies, searches indexers every 6 hours, sends downloads to qBittorrent. HD-1080p quality profile with 5.1/Atmos audio preference. No renaming (avoids interrupting streams). | 7878 |
+| **Sonarr** | TV show manager. Same as Radarr but for series. Downloads episodes sequentially. | 8989 |
+| **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr and Sonarr. | 9696 |
+| **Jellyfin** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred, optional Intel Quick Sync transcoding. | 8096 |
+| **Searcharr** | Telegram bot. `/movie <title>` for movies, `/series <title>` for TV shows. Rich results with poster images. | — |
 | **Monitor** | Download progress tracker. Sends Telegram notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. | — |
 | **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
 
@@ -165,10 +166,11 @@ Services should be accessible at:
 
 | Service | URL |
 |---------|-----|
+| Jellyfin | `http://<nas-ip>:8096` |
 | Radarr | `http://<nas-ip>:7878` |
+| Sonarr | `http://<nas-ip>:8989` |
 | qBittorrent | `http://<nas-ip>:8080` |
 | Prowlarr | `http://<nas-ip>:9696` |
-| Jellyfin | `http://<nas-ip>:8096` |
 
 Login for all: `MEDIA_USER` / `MEDIA_PASS` from your `.env`
 
@@ -274,6 +276,7 @@ Movies are downloaded as **HD-1080p** with good audio preference:
 |---------|-------------|
 | `/start <password>` | Register (one-time, password = `MEDIA_PASS`) |
 | `/movie <title>` | Search and add a movie |
+| `/series <title>` | Search and add a TV show |
 | `/help` | Show available commands |
 
 **Monitor** sends automatic notifications (no commands needed):
