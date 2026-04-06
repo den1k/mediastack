@@ -1,0 +1,665 @@
+#!/bin/bash
+# =============================================================================
+# Media Stack Auto-Setup Script
+# Configures all services after first docker compose up
+#
+# Prerequisites:
+#   - docker compose up -d has been run
+#   - All containers are healthy/running
+#   - .env is filled with your values
+#
+# Usage: ./setup.sh
+# =============================================================================
+
+set -euo pipefail
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log()  { echo -e "${GREEN}[✓]${NC} $1"; }
+warn() { echo -e "${YELLOW}[!]${NC} $1"; }
+err()  { echo -e "${RED}[✗]${NC} $1"; }
+info() { echo -e "${CYAN}[→]${NC} $1"; }
+
+# Load .env (handles values with spaces and special characters)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    while IFS= read -r line; do
+        # Skip comments and empty lines
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        # Extract key and value
+        key="${line%%=*}"
+        val="${line#*=}"
+        # Strip inline comments: only strip "  # comment" (space+space+hash)
+        # This preserves hash characters in values like API keys and bot tokens
+        val=$(echo "$val" | sed 's/  #.*$//')
+        # Trim trailing whitespace
+        val=$(echo "$val" | sed 's/[[:space:]]*$//')
+        export "$key=$val"
+    done < "$SCRIPT_DIR/.env"
+else
+    err ".env file not found in $SCRIPT_DIR"
+    exit 1
+fi
+
+# Defaults — all services use MEDIA_USER/MEDIA_PASS
+MEDIA_USER="${MEDIA_USER:-admin}"
+MEDIA_PASS="${MEDIA_PASS:-mediastack2026}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+
+echo ""
+echo "============================================"
+echo "  Media Stack Auto-Setup"
+echo "============================================"
+echo ""
+
+# ─────────────────────────────────────────────
+# Wait for services
+# ─────────────────────────────────────────────
+wait_for_service() {
+    local name="$1" url="$2" max_attempts="${3:-30}"
+    info "Waiting for $name..."
+    for i in $(seq 1 "$max_attempts"); do
+        if curl -sf -o /dev/null "$url" 2>/dev/null; then
+            log "$name is ready"
+            return 0
+        fi
+        sleep 2
+    done
+    err "$name did not start within $((max_attempts * 2))s"
+    return 1
+}
+
+wait_for_service "Gluetun"     "http://localhost:8080" 45
+wait_for_service "Radarr"      "http://localhost:7878" 30
+wait_for_service "Prowlarr"    "http://localhost:9696" 30
+wait_for_service "Jellyfin"    "http://localhost:8096" 30
+
+# ─────────────────────────────────────────────
+# 1. qBittorrent
+# ─────────────────────────────────────────────
+echo ""
+info "Configuring qBittorrent..."
+
+# Get temp password from logs
+QB_TEMP_PASS=$(docker compose logs qbittorrent 2>&1 | grep -o "temporary password.*" | tail -1 | awk '{print $NF}' || true)
+if [ -z "$QB_TEMP_PASS" ]; then
+    warn "Could not find qBittorrent temp password, trying default"
+    QB_TEMP_PASS="adminadmin"
+fi
+
+# Login
+QB_COOKIE=$(curl -s -c - http://localhost:8080/api/v2/auth/login \
+    -d "username=admin&password=$QB_TEMP_PASS" 2>/dev/null | grep SID | awk '{print $NF}' || true)
+
+if [ -z "$QB_COOKIE" ]; then
+    # Try with the permanent password (already configured)
+    QB_COOKIE=$(curl -s -c - http://localhost:8080/api/v2/auth/login \
+        -d "username=admin&password=$MEDIA_PASS" 2>/dev/null | grep SID | awk '{print $NF}' || true)
+fi
+
+if [ -n "$QB_COOKIE" ]; then
+    # Set permanent password and preferences
+    curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/downloads\",\"dht\":true,\"pex\":true,\"lsd\":true}" >/dev/null
+
+    # Create radarr category
+    curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
+        -d "category=radarr&savePath=/downloads/radarr" >/dev/null 2>&1 || true
+
+    log "qBittorrent configured (password: $MEDIA_PASS)"
+else
+    err "Could not log into qBittorrent"
+fi
+
+# ─────────────────────────────────────────────
+# 2. Get API keys
+# ─────────────────────────────────────────────
+RADARR_KEY=$(docker exec radarr cat /config/config.xml 2>/dev/null | sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p')
+PROWLARR_KEY=$(docker exec prowlarr cat /config/config.xml 2>/dev/null | sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p')
+
+if [ -z "$RADARR_KEY" ]; then err "Could not get Radarr API key"; exit 1; fi
+if [ -z "$PROWLARR_KEY" ]; then err "Could not get Prowlarr API key"; exit 1; fi
+
+log "Radarr API key:  $RADARR_KEY"
+log "Prowlarr API key: $PROWLARR_KEY"
+
+# Update .env with current Radarr API key (always sync to running instance)
+if grep -q "^RADARR_API_KEY=" "$SCRIPT_DIR/.env" 2>/dev/null; then
+    sed -i.bak "s/^RADARR_API_KEY=.*/RADARR_API_KEY=$RADARR_KEY/" "$SCRIPT_DIR/.env"
+    rm -f "$SCRIPT_DIR/.env.bak"
+    log "Updated .env with Radarr API key"
+fi
+
+# ─────────────────────────────────────────────
+# 3. Radarr — Root folder + Download Client
+# ─────────────────────────────────────────────
+echo ""
+info "Configuring Radarr..."
+
+# Ensure root folder exists
+EXISTING_RF=$(curl -s http://localhost:7878/api/v3/rootfolder \
+    -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+
+if [ "$EXISTING_RF" = "0" ]; then
+    curl -s -X POST http://localhost:7878/api/v3/rootfolder \
+        -H "X-Api-Key: $RADARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d '{"path": "/movies"}' >/dev/null
+    log "Radarr → root folder /movies added"
+else
+    log "Radarr → root folder already configured (skipped)"
+fi
+
+# Check if download client already exists
+EXISTING_DC=$(curl -s http://localhost:7878/api/v3/downloadclient \
+    -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+
+if [ "$EXISTING_DC" = "0" ]; then
+    curl -s -X POST http://localhost:7878/api/v3/downloadclient \
+        -H "X-Api-Key: $RADARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"enable\": true,
+            \"protocol\": \"torrent\",
+            \"priority\": 1,
+            \"removeCompletedDownloads\": true,
+            \"removeFailedDownloads\": true,
+            \"name\": \"qBittorrent\",
+            \"implementation\": \"QBittorrent\",
+            \"configContract\": \"QBittorrentSettings\",
+            \"fields\": [
+                {\"name\": \"host\", \"value\": \"gluetun\"},
+                {\"name\": \"port\", \"value\": 8080},
+                {\"name\": \"useSsl\", \"value\": false},
+                {\"name\": \"urlBase\"},
+                {\"name\": \"username\", \"value\": \"admin\"},
+                {\"name\": \"password\", \"value\": \"$MEDIA_PASS\"},
+                {\"name\": \"movieCategory\", \"value\": \"radarr\"},
+                {\"name\": \"movieImportedCategory\"},
+                {\"name\": \"recentMoviePriority\", \"value\": 0},
+                {\"name\": \"olderMoviePriority\", \"value\": 0},
+                {\"name\": \"initialState\", \"value\": 0},
+                {\"name\": \"sequentialOrder\", \"value\": true},
+                {\"name\": \"firstAndLastFirst\", \"value\": true}
+            ]
+        }" >/dev/null
+    log "Radarr → qBittorrent download client added"
+else
+    log "Radarr → download client already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 4. Radarr — Enable movie renaming
+# ─────────────────────────────────────────────
+curl -s -X PUT http://localhost:7878/api/v3/config/naming \
+    -H "X-Api-Key: $RADARR_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"renameMovies": true, "id": 1}' >/dev/null
+log "Radarr → movie renaming enabled"
+
+# ─────────────────────────────────────────────
+# 4b. Radarr — Custom format: prefer 5.1/Atmos/DTS-HD audio
+# ─────────────────────────────────────────────
+EXISTING_CF=$(curl -s http://localhost:7878/api/v3/customformat \
+    -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+
+if [ "$EXISTING_CF" = "0" ]; then
+    CF_ID=$(curl -s -X POST "http://localhost:7878/api/v3/customformat" \
+        -H "X-Api-Key: $RADARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d '{
+            "name": "Good Audio (5.1/Atmos/DTS-HD)",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {"name":"Dolby Atmos","implementation":"ReleaseTitleSpecification","negate":false,"required":false,"fields":[{"name":"value","value":"\\batmos\\b"}]},
+                {"name":"DTS-HD MA","implementation":"ReleaseTitleSpecification","negate":false,"required":false,"fields":[{"name":"value","value":"\\bdts[-. ]?hd([-. ]?ma)?\\b"}]},
+                {"name":"TrueHD","implementation":"ReleaseTitleSpecification","negate":false,"required":false,"fields":[{"name":"value","value":"\\btruehd\\b"}]},
+                {"name":"5.1 Surround","implementation":"ReleaseTitleSpecification","negate":false,"required":false,"fields":[{"name":"value","value":"\\b5[. ]1\\b"}]},
+                {"name":"7.1 Surround","implementation":"ReleaseTitleSpecification","negate":false,"required":false,"fields":[{"name":"value","value":"\\b7[. ]1\\b"}]}
+            ]
+        }' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])" 2>/dev/null)
+    log "Radarr → custom format 'Good Audio' created (ID $CF_ID)"
+else
+    CF_ID=$(curl -s http://localhost:7878/api/v3/customformat \
+        -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])" 2>/dev/null)
+    log "Radarr → custom format already exists (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 4c. Radarr — Configure HD-1080p profile (upgrade enabled, prefer good audio)
+# ─────────────────────────────────────────────
+PROFILE_JSON=$(curl -s "http://localhost:7878/api/v3/qualityprofile/4" -H "X-Api-Key: $RADARR_KEY")
+NEEDS_UPDATE=$(echo "$PROFILE_JSON" | python3 -c "
+import sys,json
+p = json.load(sys.stdin)
+# Check if already configured
+if p['upgradeAllowed'] and p['cutoff'] == 7:
+    print('no')
+else:
+    print('yes')
+" 2>/dev/null)
+
+if [ "$NEEDS_UPDATE" = "yes" ]; then
+    echo "$PROFILE_JSON" | python3 -c "
+import sys,json
+p = json.load(sys.stdin)
+p['upgradeAllowed'] = True
+p['cutoff'] = 7  # Bluray-1080p
+# Disable HDTV-1080p (poor audio usually)
+for item in p['items']:
+    q = item.get('quality', {})
+    if q.get('id') == 9:
+        item['allowed'] = False
+# Add good audio custom format with score boost
+p['formatItems'] = [{'format': $CF_ID, 'name': 'Good Audio (5.1/Atmos/DTS-HD)', 'score': 100}]
+p['minFormatScore'] = 0
+p['cutoffFormatScore'] = 0
+print(json.dumps(p))
+" | curl -s -X PUT "http://localhost:7878/api/v3/qualityprofile/4" \
+        -H "X-Api-Key: $RADARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d @- >/dev/null
+    log "Radarr → HD-1080p profile: upgrade enabled, cutoff=Bluray-1080p, prefer 5.1/Atmos"
+else
+    log "Radarr → HD-1080p profile already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 4d. Radarr — Set login credentials
+# ─────────────────────────────────────────────
+RADARR_AUTH=$(curl -s "http://localhost:7878/api/v3/config/host" -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
+if [ "$RADARR_AUTH" = "none" ]; then
+    curl -s "http://localhost:7878/api/v3/config/host" -H "X-Api-Key: $RADARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['authenticationMethod'] = 'forms'
+d['username'] = '$MEDIA_USER'
+d['password'] = '$MEDIA_PASS'
+d['passwordConfirmation'] = '$MEDIA_PASS'
+print(json.dumps(d))
+" | curl -s -X PUT "http://localhost:7878/api/v3/config/host" \
+        -H "X-Api-Key: $RADARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d @- >/dev/null
+    log "Radarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+else
+    log "Radarr → login already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 5. Radarr — Set RSS sync interval (6 hours)
+# ─────────────────────────────────────────────
+curl -s -X PUT http://localhost:7878/api/v3/config/indexer \
+    -H "X-Api-Key: $RADARR_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"rssSyncInterval": 360, "id": 1}' >/dev/null
+log "Radarr → RSS sync interval set to 360 min (6 hours)"
+
+# ─────────────────────────────────────────────
+# 6. Radarr — Telegram notifications
+# ─────────────────────────────────────────────
+if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+    EXISTING_NOTIF=$(curl -s http://localhost:7878/api/v3/notification \
+        -H "X-Api-Key: $RADARR_KEY" | python3 -c "
+import sys,json
+notifs = json.load(sys.stdin)
+print(len([n for n in notifs if n['implementation'] == 'Telegram']))
+" 2>/dev/null)
+
+    if [ "$EXISTING_NOTIF" = "0" ]; then
+        curl -s -X POST http://localhost:7878/api/v3/notification \
+            -H "X-Api-Key: $RADARR_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+                \"name\": \"Telegram\",
+                \"implementation\": \"Telegram\",
+                \"configContract\": \"TelegramSettings\",
+                \"onGrab\": true,
+                \"onDownload\": true,
+                \"onUpgrade\": true,
+                \"onMovieAdded\": true,
+                \"onMovieDelete\": false,
+                \"onMovieFileDelete\": false,
+                \"onHealthIssue\": true,
+                \"fields\": [
+                    {\"name\": \"botToken\", \"value\": \"$TELEGRAM_BOT_TOKEN\"},
+                    {\"name\": \"chatId\", \"value\": \"$TELEGRAM_CHAT_ID\"},
+                    {\"name\": \"topicId\"},
+                    {\"name\": \"sendSilently\", \"value\": false},
+                    {\"name\": \"includeAppNameInTitle\", \"value\": true},
+                    {\"name\": \"includeInstanceNameInTitle\", \"value\": false},
+                    {\"name\": \"metadataLinks\", \"value\": []}
+                ]
+            }" >/dev/null
+        log "Radarr → Telegram notifications enabled"
+    else
+        log "Radarr → Telegram notification already exists (skipped)"
+    fi
+else
+    warn "Radarr → Telegram not configured (set TELEGRAM_CHAT_ID in .env)"
+    warn "  Get your chat ID: message @userinfobot on Telegram"
+fi
+
+# ─────────────────────────────────────────────
+# 7. Prowlarr — Connect to Radarr
+# ─────────────────────────────────────────────
+echo ""
+info "Configuring Prowlarr..."
+
+EXISTING_APPS=$(curl -s http://localhost:9696/api/v1/applications \
+    -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+
+if [ "$EXISTING_APPS" = "0" ]; then
+    curl -s -X POST http://localhost:9696/api/v1/applications \
+        -H "X-Api-Key: $PROWLARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"name\": \"Radarr\",
+            \"syncLevel\": \"fullSync\",
+            \"implementation\": \"Radarr\",
+            \"configContract\": \"RadarrSettings\",
+            \"fields\": [
+                {\"name\": \"prowlarrUrl\", \"value\": \"http://prowlarr:9696\"},
+                {\"name\": \"baseUrl\", \"value\": \"http://radarr:7878\"},
+                {\"name\": \"apiKey\", \"value\": \"$RADARR_KEY\"},
+                {\"name\": \"syncCategories\", \"value\": [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080, 2090]},
+                {\"name\": \"syncRejectBlocklistedTorrentHashesWhileGrabbing\", \"value\": false}
+            ]
+        }" >/dev/null
+    log "Prowlarr → Radarr app connection added (indexers will auto-sync)"
+else
+    log "Prowlarr → Radarr already connected (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 7a. Prowlarr — Set login credentials
+# ─────────────────────────────────────────────
+PROWLARR_AUTH=$(curl -s "http://localhost:9696/api/v1/config/host" -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
+if [ "$PROWLARR_AUTH" = "none" ]; then
+    curl -s "http://localhost:9696/api/v1/config/host" -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "
+import sys,json
+d = json.load(sys.stdin)
+d['authenticationMethod'] = 'forms'
+d['username'] = '$MEDIA_USER'
+d['password'] = '$MEDIA_PASS'
+d['passwordConfirmation'] = '$MEDIA_PASS'
+print(json.dumps(d))
+" | curl -s -X PUT "http://localhost:9696/api/v1/config/host" \
+        -H "X-Api-Key: $PROWLARR_KEY" \
+        -H "Content-Type: application/json" \
+        -d @- >/dev/null
+    log "Prowlarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+else
+    log "Prowlarr → login already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 7b. Prowlarr — Add public torrent indexers
+# ─────────────────────────────────────────────
+EXISTING_INDEXERS=$(curl -s http://localhost:9696/api/v1/indexer \
+    -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+
+if [ "$EXISTING_INDEXERS" = "0" ]; then
+    info "Adding public torrent indexers..."
+
+    add_prowlarr_indexer() {
+        local name="$1" defFile="$2" baseUrl="$3" impl="${4:-Cardigann}" contract="${5:-CardigannSettings}" extra="${6:-}"
+
+        local def_field=""
+        [ "$impl" = "Cardigann" ] && def_field="{\"name\": \"definitionFile\", \"value\": \"$defFile\"},"
+
+        local resp
+        resp=$(curl -s -X POST "http://localhost:9696/api/v1/indexer" \
+            -H "X-Api-Key: $PROWLARR_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+                \"name\": \"$name\",
+                \"implementation\": \"$impl\",
+                \"configContract\": \"$contract\",
+                \"protocol\": \"torrent\",
+                \"privacy\": \"public\",
+                \"enable\": true,
+                \"priority\": 25,
+                \"appProfileId\": 1,
+                \"fields\": [
+                    $def_field
+                    {\"name\": \"baseUrl\", \"value\": \"$baseUrl\"},
+                    {\"name\": \"baseSettings.queryLimit\"},
+                    {\"name\": \"baseSettings.grabLimit\"},
+                    {\"name\": \"baseSettings.limitsUnit\", \"value\": 0},
+                    {\"name\": \"torrentBaseSettings.appMinimumSeeders\", \"value\": 1},
+                    {\"name\": \"torrentBaseSettings.seedRatio\"},
+                    {\"name\": \"torrentBaseSettings.seedTime\"},
+                    {\"name\": \"torrentBaseSettings.packSeedTime\"},
+                    {\"name\": \"torrentBaseSettings.preferMagnetUrl\", \"value\": true}
+                    $extra
+                ]
+            }" 2>&1)
+
+        local id
+        id=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
+        if [ -n "$id" ]; then
+            log "  $name added"
+        else
+            warn "  $name failed (may need Cloudflare bypass — add manually)"
+        fi
+    }
+
+    # Knaben — meta-search aggregator, very reliable
+    add_prowlarr_indexer "Knaben" "" "" "Knaben" "NoAuthTorrentBaseSettings"
+
+    # YTS — small movie files, great for limited storage
+    add_prowlarr_indexer "YTS" "yts" "https://yts.bz/"
+
+    # The Pirate Bay
+    add_prowlarr_indexer "The Pirate Bay" "thepiratebay" "https://thepiratebay.org/"
+
+    # TorrentGalaxy
+    add_prowlarr_indexer "TorrentGalaxy" "torrentgalaxyclone" "https://torrentgalaxy.info/"
+
+    # LimeTorrents
+    add_prowlarr_indexer "LimeTorrents" "limetorrents" "https://www.limetorrents.fun/" "Cardigann" "CardigannSettings" ',{"name":"downloadlink","value":1},{"name":"downloadlink2","value":0},{"name":"sort","value":0}'
+
+    # 1337x — often behind Cloudflare, may fail
+    add_prowlarr_indexer "1337x" "1337x" "https://1337x.to/" "Cardigann" "CardigannSettings" ',{"name":"downloadlink","value":0},{"name":"downloadlink2","value":1},{"name":"sort","value":2},{"name":"type","value":1}'
+
+    log "Prowlarr → indexer setup complete"
+else
+    log "Prowlarr → $EXISTING_INDEXERS indexers already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 8. Jellyfin — Complete setup wizard + add library
+# ─────────────────────────────────────────────
+echo ""
+info "Configuring Jellyfin..."
+
+JELLYFIN_SETUP=$(curl -s http://localhost:8096/System/Info/Public | python3 -c "
+import sys,json; print(json.load(sys.stdin).get('StartupWizardCompleted', False))
+" 2>/dev/null)
+
+if [ "$JELLYFIN_SETUP" = "False" ]; then
+    # Wait until wizard API is actually responsive (not just the public endpoint)
+    info "Waiting for Jellyfin wizard API..."
+    for _try in $(seq 1 20); do
+        WIZARD_RESP=$(curl -sf http://localhost:8096/Startup/User 2>/dev/null || true)
+        [ -n "$WIZARD_RESP" ] && break
+        sleep 2
+    done
+
+    # Step 1: Set language/locale
+    curl -s -X POST http://localhost:8096/Startup/Configuration \
+        -H "Content-Type: application/json" \
+        -d '{"UICulture":"en-US","MetadataCountryCode":"US","PreferredMetadataLanguage":"en"}' >/dev/null
+
+    # Step 2: Create admin user (verify success with HTTP status)
+    USER_HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8096/Startup/User \
+        -H "Content-Type: application/json" \
+        -d "{\"Name\":\"$MEDIA_USER\",\"Password\":\"$MEDIA_PASS\"}")
+    if [ "$USER_HTTP" = "204" ]; then
+        log "Jellyfin → admin user created"
+    else
+        warn "Jellyfin → user creation returned HTTP $USER_HTTP (may need manual setup)"
+    fi
+
+    # Step 3: Set remote access
+    curl -s -X POST http://localhost:8096/Startup/RemoteAccess \
+        -H "Content-Type: application/json" \
+        -d '{"EnableRemoteAccess":true,"EnableAutomaticPortMapping":false}' >/dev/null
+
+    # Step 4: Complete wizard
+    curl -s -X POST http://localhost:8096/Startup/Complete >/dev/null
+
+    log "Jellyfin → setup wizard completed"
+
+    # Wait for Jellyfin to fully initialize after wizard completion
+    info "Waiting for Jellyfin to initialize after wizard..."
+    JF_TOKEN=""
+    for _try in $(seq 1 15); do
+        sleep 4
+        JF_AUTH=$(curl -s -X POST http://localhost:8096/Users/AuthenticateByName \
+            -H "Content-Type: application/json" \
+            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\"" \
+            -d "{\"Username\":\"$MEDIA_USER\",\"Pw\":\"$MEDIA_PASS\"}" || true)
+        JF_TOKEN=$(echo "$JF_AUTH" | python3 -c "import sys,json; print(json.load(sys.stdin).get('AccessToken',''))" 2>/dev/null || true)
+        [ -n "$JF_TOKEN" ] && break
+    done
+
+    if [ -n "$JF_TOKEN" ]; then
+        # Add Movies library
+        # One library with both completed movies and in-progress downloads
+        curl -s -X POST "http://localhost:8096/Library/VirtualFolders?name=Movies&collectionType=movies&refreshLibrary=true" \
+            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\", Token=\"$JF_TOKEN\"" \
+            -H "Content-Type: application/json" \
+            -d '{
+                "LibraryOptions": {
+                    "EnableRealtimeMonitor": true,
+                    "EnableAutomaticSeriesGrouping": false,
+                    "SaveLocalMetadata": false,
+                    "PreferredMetadataLanguage": "en",
+                    "MetadataCountryCode": "US",
+                    "PathInfos": [{"Path": "/media/movies"}, {"Path": "/media/downloads"}]
+                }
+            }' >/dev/null
+        log "Jellyfin → Movies library added (completed + in-progress downloads)"
+    else
+        warn "Jellyfin → could not authenticate to add library (add manually at :8096)"
+    fi
+else
+    log "Jellyfin → already set up (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 9. Restart Searcharr + Monitor
+# ─────────────────────────────────────────────
+echo ""
+info "Restarting Searcharr and download monitor..."
+docker compose up -d --build --force-recreate searcharr monitor >/dev/null 2>&1
+
+# Wait for Searcharr to stabilize
+for _try in $(seq 1 12); do
+    sleep 5
+    SEARCHARR_STATUS=$(docker compose ps searcharr --format json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('State','unknown'))" 2>/dev/null || echo "unknown")
+    [ "$SEARCHARR_STATUS" = "running" ] && break
+done
+
+if [ "$SEARCHARR_STATUS" = "running" ]; then
+    log "Searcharr running (Telegram movie search)"
+else
+    warn "Searcharr may still be starting"
+fi
+log "Download monitor running (notifications at 0%/5%/10min/100%)"
+
+# Register Telegram bot commands + description
+if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+    curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyCommands" \
+        -H "Content-Type: application/json" \
+        -d '{
+            "commands": [
+                {"command": "start", "description": "Register with the bot"},
+                {"command": "movie", "description": "Search and add a movie"},
+                {"command": "help", "description": "Show available commands"}
+            ]
+        }' >/dev/null 2>&1
+    curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
+        -H "Content-Type: application/json" \
+        -d '{"description": "Movie download bot. Send /start open to register, then /movie to search and add movies."}' >/dev/null 2>&1
+    curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
+        -H "Content-Type: application/json" \
+        -d '{"short_description": "Search, download, and stream movies"}' >/dev/null 2>&1
+    log "Telegram bot commands registered"
+
+    # Send startup message
+    if [ -n "$TELEGRAM_CHAT_ID" ]; then
+        MSG="🎬 <b>Media Stack is ready!</b>\n\n"
+        MSG="${MSG}<b>Commands:</b>\n"
+        MSG="${MSG}/movie — search and add a movie\n"
+        MSG="${MSG}/help — show commands\n\n"
+        MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
+        MSG="${MSG}<b>Tip:</b> Register first with /start open"
+        curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{\"chat_id\": \"$TELEGRAM_CHAT_ID\", \"text\": \"$MSG\", \"parse_mode\": \"HTML\"}" >/dev/null 2>&1
+        log "Telegram startup message sent"
+    fi
+fi
+
+# ─────────────────────────────────────────────
+# 10. Verify VPN
+# ─────────────────────────────────────────────
+echo ""
+info "Verifying VPN routing..."
+VPN_IP=$(docker exec gluetun wget -qO- https://api.ipify.org 2>/dev/null || echo "failed")
+QB_IP=$(docker exec qbittorrent curl -sf https://api.ipify.org 2>/dev/null || echo "failed")
+REAL_IP=$(curl -sf https://api.ipify.org 2>/dev/null || echo "unknown")
+
+if [ "$VPN_IP" != "failed" ] && [ "$VPN_IP" != "$REAL_IP" ]; then
+    log "VPN is working: $VPN_IP (your real IP: $REAL_IP)"
+else
+    err "VPN may not be working! VPN IP: $VPN_IP, Real IP: $REAL_IP"
+fi
+
+if [ "$QB_IP" = "$VPN_IP" ]; then
+    log "qBittorrent is routing through VPN"
+else
+    err "qBittorrent may not be routing through VPN! QB IP: $QB_IP, VPN IP: $VPN_IP"
+fi
+
+# ─────────────────────────────────────────────
+# Summary
+# ─────────────────────────────────────────────
+echo ""
+echo "============================================"
+echo "  Setup Complete!"
+echo "============================================"
+echo ""
+echo "  Login:        $MEDIA_USER / $MEDIA_PASS (all services)"
+echo ""
+echo "  Services:"
+echo "    Radarr:       http://localhost:7878"
+echo "    qBittorrent:  http://localhost:8080"
+echo "    Prowlarr:     http://localhost:9696"
+echo "    Jellyfin:     http://localhost:8096"
+echo "    Searcharr:    Telegram bot (/movie to search)"
+echo "    Monitor:      Auto-notifications (0%/5%/10min/100%)"
+echo ""
+echo "  API Keys:"
+echo "    Radarr:   $RADARR_KEY"
+echo "    Prowlarr: $PROWLARR_KEY"
+echo ""
+if [ -z "$TELEGRAM_CHAT_ID" ]; then
+    echo -e "  ${YELLOW}TODO:${NC}"
+    echo "    1. Get your Telegram chat ID: message @userinfobot on Telegram"
+    echo "    2. Add TELEGRAM_CHAT_ID=<your-id> to .env"
+    echo "    3. Re-run this script to enable Telegram notifications"
+    echo ""
+fi
+echo "  Try it:"
+echo "    1. Send /start open to your Telegram bot"
+echo "    2. Send /movie Interstellar"
+echo ""

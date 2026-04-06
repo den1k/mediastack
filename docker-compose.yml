@@ -1,0 +1,270 @@
+# =============================================================================
+# Synology DS220+ Media Stack
+# Radarr + qBittorrent (VPN) + Prowlarr + Jellyfin + Searcharr (Telegram)
+#
+# Usage:
+#   Local testing:  docker compose up -d        (uses ./config/* paths)
+#   Synology:       Change volume paths below    (use /volume1/docker/mediastack/*)
+#
+# Network design:
+#   - Only qBittorrent routes through Gluetun VPN (kill-switch enforced)
+#   - All other services run on the default bridge network
+#   - Services communicate via the "mediastack" Docker network
+# =============================================================================
+
+networks:
+  mediastack:
+    name: mediastack
+    driver: bridge
+
+services:
+  # ===========================================================================
+  # GLUETUN — VPN Gateway (WireGuard preferred)
+  # Only qBittorrent uses this as its network
+  # Docs: https://github.com/qdm12/gluetun-wiki
+  # ===========================================================================
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER}
+      - VPN_TYPE=${VPN_TYPE}
+      # WireGuard (Surfshark)
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
+      # Server selection
+      - SERVER_COUNTRIES=${SERVER_COUNTRIES:-Netherlands}
+      # Firewall: allow qBittorrent WebUI + torrent port from LAN
+      - FIREWALL_INPUT_PORTS=8080
+      - FIREWALL_VPN_INPUT_PORTS=6881
+      - FIREWALL_OUTBOUND_SUBNETS=${LAN_SUBNET}
+      # Health check targets
+      - HEALTH_TARGET_ADDRESS=cloudflare.com:443
+      - TZ=${TZ}
+    ports:
+      # qBittorrent WebUI — exposed here because qbit shares gluetun's network
+      - "8080:8080"
+      # qBittorrent torrent port
+      - "6881:6881"
+      - "6881:6881/udp"
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/gluetun:/gluetun
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/gluetun:/gluetun
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+    # Built-in healthcheck from gluetun image (checks VPN connectivity)
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null https://cloudflare.com || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ===========================================================================
+  # QBITTORRENT — Download Client (routed through Gluetun VPN)
+  # WebUI available at http://<host>:8080 (via gluetun)
+  # ===========================================================================
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    # Route ALL traffic through Gluetun VPN — this is the kill-switch
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - WEBUI_PORT=8080
+      - TORRENTING_PORT=6881
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/qbittorrent:/config
+      - ./media/downloads:/downloads
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/qbittorrent:/config
+      # - /volume1/media/downloads:/downloads
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # PROWLARR — Indexer Manager
+  # WebUI: http://<host>:9696
+  # ===========================================================================
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    ports:
+      - "9696:9696"
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/prowlarr:/config
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/prowlarr:/config
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # RADARR — Movie Manager
+  # WebUI: http://<host>:7878
+  # ===========================================================================
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    depends_on:
+      - prowlarr
+      - qbittorrent
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    ports:
+      - "7878:7878"
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/radarr:/config
+      - ./media/downloads:/downloads
+      - ./media/movies:/movies
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/radarr:/config
+      # - /volume1/media/downloads:/downloads
+      # - /volume1/media/movies:/movies
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # JELLYFIN — Media Server
+  # WebUI: http://<host>:8096
+  # ===========================================================================
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    ports:
+      - "8096:8096"
+      # Optional: DLNA discovery (requires host network or these ports)
+      # - "7359:7359/udp"
+      # - "1900:1900/udp"
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/jellyfin:/config
+      - ./config/jellyfin/cache:/cache
+      - ./media/movies:/media/movies:ro
+      - ./media/downloads:/media/downloads:ro
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/jellyfin:/config
+      # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
+      # - /volume1/media/movies:/media/movies:ro
+      # - /volume1/media/downloads:/media/downloads:ro
+    # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # SEARCHARR — Telegram Bot for adding movies via chat
+  # No WebUI — interacted with via Telegram only
+  # ===========================================================================
+  searcharr:
+    image: toddrob/searcharr:latest
+    container_name: searcharr
+    depends_on:
+      - radarr
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/searcharr/settings.py:/app/settings.py
+      - ./config/searcharr/data:/app/data
+      - ./config/searcharr/logs:/app/logs
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume1/docker/mediastack/config/searcharr/settings.py:/app/settings.py
+      # - /volume1/docker/mediastack/config/searcharr/data:/app/data
+      # - /volume1/docker/mediastack/config/searcharr/logs:/app/logs
+    environment:
+      - TZ=${TZ}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - MEDIA_PASS=${MEDIA_PASS:-mediastack2026}
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # MONITOR — Download progress notifications via Telegram
+  # Sends alerts at 0%, 5%, 100%, and if still downloading after 10 min
+  # ===========================================================================
+  monitor:
+    build: ./monitor
+    container_name: monitor
+    depends_on:
+      - qbittorrent
+    environment:
+      - QB_URL=http://gluetun:8080
+      - QB_USER=${MEDIA_USER:-admin}
+      - QB_PASS=${MEDIA_PASS:-mediastack2026}
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - JELLYFIN_URL=http://jellyfin:8096
+      - PROWLARR_URL=http://prowlarr:9696
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - POLL_INTERVAL=15
+      - TZ=${TZ}
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # WATCHTOWER — Auto-update containers weekly
+  # Pulls new images and recreates containers on Sunday at 4 AM
+  # ===========================================================================
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    environment:
+      - TZ=${TZ}
+      # Check for updates weekly on Sunday at 4 AM
+      - WATCHTOWER_SCHEDULE=0 0 4 * * 0
+      # Remove old images after updating
+      - WATCHTOWER_CLEANUP=true
+      # Only update containers in this compose project
+      - WATCHTOWER_SCOPE=mediastack
+      # Send Telegram notification on updates
+      - WATCHTOWER_NOTIFICATIONS=shoutrrr
+      - WATCHTOWER_NOTIFICATION_URL=telegram://${TELEGRAM_BOT_TOKEN}@telegram?chats=${TELEGRAM_CHAT_ID}&parseMode=HTML
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped

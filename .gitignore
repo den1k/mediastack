@@ -1,0 +1,12 @@
+.env
+config/gluetun/
+config/qbittorrent/
+config/radarr/
+config/prowlarr/
+config/jellyfin/
+config/searcharr/data/
+config/searcharr/logs/
+media/
+__pycache__/
+*.pyc
+monitor/bot.py
