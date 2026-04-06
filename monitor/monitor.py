@@ -16,6 +16,9 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
 LOCAL_IP = os.environ.get("LOCAL_IP", "localhost")
+JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "http://jellyfin:8096")
+JELLYFIN_USER = os.environ.get("MEDIA_USER", "admin")
+JELLYFIN_PASS = os.environ.get("MEDIA_PASS", "mediastack2026")
 
 # Track per torrent: milestones sent + first-seen timestamp
 torrents_state = {}  # hash -> {"milestones": set(), "first_seen": float}
@@ -32,6 +35,32 @@ def send_telegram(text):
         urllib.request.urlopen(req, timeout=10)
     except Exception as e:
         log.error(f"Telegram send failed: {e}")
+
+
+_jf_token = None
+
+def jellyfin_scan():
+    """Trigger a Jellyfin library scan."""
+    global _jf_token
+    try:
+        # Auth if needed
+        if not _jf_token:
+            data = json.dumps({"Username": JELLYFIN_USER, "Pw": JELLYFIN_PASS}).encode()
+            req = urllib.request.Request(
+                f"{JELLYFIN_URL}/Users/AuthenticateByName", data=data,
+                headers={"Content-Type": "application/json",
+                         "X-Emby-Authorization": 'MediaBrowser Client="Monitor", Device="CLI", DeviceId="monitor1", Version="1.0"'})
+            resp = urllib.request.urlopen(req, timeout=10)
+            _jf_token = json.loads(resp.read())["AccessToken"]
+
+        req = urllib.request.Request(
+            f"{JELLYFIN_URL}/Library/Refresh", method="POST",
+            headers={"X-Emby-Authorization": f'MediaBrowser Client="Monitor", Device="CLI", DeviceId="monitor1", Version="1.0", Token="{_jf_token}"'})
+        urllib.request.urlopen(req, timeout=10)
+        log.info("Jellyfin library scan triggered")
+    except Exception as e:
+        _jf_token = None  # re-auth next time
+        log.error(f"Jellyfin scan failed: {e}")
 
 
 def format_size(b):
@@ -135,6 +164,7 @@ def check_milestones():
                 f"• qBittorrent: http://{LOCAL_IP}:8080\n"
                 f"• Prowlarr: http://{LOCAL_IP}:9696")
             log.info(f"Notified: started — {name}")
+            jellyfin_scan()
 
         # ── 5% — ready to stream
         if "5pct" not in ms and pct >= 5 and state in ("downloading", "forcedDL"):
@@ -146,6 +176,7 @@ def check_milestones():
                 f"⬇️ {speed} · ⏱ {eta}\n\n"
                 f"The movie should now be playable on Jellyfin.")
             log.info(f"Notified: 5% — {name}")
+            jellyfin_scan()
 
         # ── 10 min still downloading
         if "10min" not in ms and (now - first_seen) >= 600 and pct < 100 and state in ACTIVE_STATES:
@@ -166,6 +197,7 @@ def check_milestones():
                 f"💾 {size}\n\n"
                 f"Available on Jellyfin now.")
             log.info(f"Notified: complete — {name}")
+            jellyfin_scan()
 
     # Clean up finished torrents
     active_hashes = {t["hash"] for t in torrents}

@@ -272,6 +272,8 @@ services:
       - RADARR_URL=http://radarr:7878
       - RADARR_API_KEY=${RADARR_API_KEY}
       - JELLYFIN_URL=http://jellyfin:8096
+      - MEDIA_USER=${MEDIA_USER:-admin}
+      - MEDIA_PASS=${MEDIA_PASS:-mediastack2026}
       - PROWLARR_URL=http://prowlarr:9696
       - LOCAL_IP=${LOCAL_IP:-localhost}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
