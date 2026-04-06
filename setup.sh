@@ -793,7 +793,7 @@ if [ "$JELLYFIN_SETUP" = "False" ]; then
             -d '{
                 "LibraryOptions": {
                     "EnableRealtimeMonitor": true,
-                    "PathInfos": [{"Path": "/media/tv"}]
+                    "PathInfos": [{"Path": "/media/tv"}, {"Path": "/media/downloads"}]
                 }
             }' >/dev/null
         log "Jellyfin → TV Shows library added (/media/tv)"
