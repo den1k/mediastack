@@ -206,13 +206,13 @@ services:
       # ── LOCAL TESTING ──
       - ./config/jellyfin:/config
       - ./config/jellyfin/cache:/cache
-      - ./media/movies:/media/movies:ro
-      - ./media/tv:/media/tv:ro
+      - ./media/movies:/media/movies
+      - ./media/tv:/media/tv
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/jellyfin:/config
       # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
-      # - /volume1/media/movies:/media/movies:ro
-      # - /volume1/media/tv:/media/tv:ro
+      # - /volume1/media/movies:/media/movies
+      # - /volume1/media/tv:/media/tv
     # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
     # devices:
     #   - /dev/dri:/dev/dri
