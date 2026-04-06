@@ -146,9 +146,11 @@ services:
       # ── LOCAL TESTING ──
       - ./config/radarr:/config
       - ./media/movies:/movies
+      - ./media/downloads:/downloads
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/radarr:/config
       # - /volume1/media/movies:/movies
+      # - /volume1/media/downloads:/downloads
     networks:
       - mediastack
     labels:
@@ -207,11 +209,13 @@ services:
       - ./config/jellyfin:/config
       - ./config/jellyfin/cache:/cache
       - ./media/movies:/media/movies
+      - ./media/downloads:/media/downloads
       - ./media/tv:/media/tv
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/jellyfin:/config
       # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
       # - /volume1/media/movies:/media/movies
+      # - /volume1/media/downloads:/media/downloads
       # - /volume1/media/tv:/media/tv
     # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
     # devices:

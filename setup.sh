@@ -110,7 +110,7 @@ if [ -n "$QB_COOKIE" ]; then
 
     # Create categories — downloads go directly to media folders
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
-        -d "category=radarr&savePath=/movies" >/dev/null 2>&1 || true
+        -d "category=radarr&savePath=/downloads" >/dev/null 2>&1 || true
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
         -d "category=sonarr&savePath=/downloads" >/dev/null 2>&1 || true
 
@@ -236,11 +236,11 @@ curl -s http://localhost:7878/api/v3/config/naming \
     -H "X-Api-Key: $RADARR_KEY" | python3 -c "
 import sys,json
 d = json.load(sys.stdin)
-d['renameMovies'] = False
+d['renameMovies'] = True
 print(json.dumps(d))
 " | curl -s -X PUT http://localhost:7878/api/v3/config/naming \
     -H "X-Api-Key: $RADARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
-log "Radarr → movie renaming disabled (Jellyfin uses metadata for display names)"
+log "Radarr → movie renaming enabled"
 
 # Disable hardlinks (avoids duplicate files since download + movie folder are the same)
 # Enable delete empty folders after import
@@ -499,11 +499,11 @@ curl -s http://localhost:8989/api/v3/config/naming \
     -H "X-Api-Key: $SONARR_KEY" | python3 -c "
 import sys,json
 d = json.load(sys.stdin)
-d['renameEpisodes'] = False
+d['renameEpisodes'] = True
 print(json.dumps(d))
 " | curl -s -X PUT http://localhost:8989/api/v3/config/naming \
     -H "X-Api-Key: $SONARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
-log "Sonarr → episode renaming disabled"
+log "Sonarr → episode renaming enabled"
 
 # Disable hardlinks
 curl -s http://localhost:8989/api/v3/config/mediamanagement \
@@ -781,7 +781,7 @@ if [ "$JELLYFIN_SETUP" = "False" ]; then
                     "SaveLocalMetadata": false,
                     "PreferredMetadataLanguage": "en",
                     "MetadataCountryCode": "US",
-                    "PathInfos": [{"Path": "/media/movies"}]
+                    "PathInfos": [{"Path": "/media/movies"}, {"Path": "/media/downloads"}]
                 }
             }' >/dev/null
         log "Jellyfin → Movies library added (/media/movies)"
@@ -802,6 +802,55 @@ if [ "$JELLYFIN_SETUP" = "False" ]; then
     fi
 else
     log "Jellyfin → already set up (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 8b. Connect Radarr + Sonarr to Jellyfin (auto library scan on import/delete)
+# ─────────────────────────────────────────────
+JF_AUTH_CHECK=$(curl -s -X POST http://localhost:8096/Users/AuthenticateByName \
+    -H "Content-Type: application/json" \
+    -H "X-Emby-Authorization: MediaBrowser Client=\"Setup\", Device=\"CLI\", DeviceId=\"setup1\", Version=\"1.0\"" \
+    -d "{\"Username\":\"$MEDIA_USER\",\"Pw\":\"$MEDIA_PASS\"}" || true)
+JF_API_KEY=$(echo "$JF_AUTH_CHECK" | python3 -c "import sys,json; print(json.load(sys.stdin).get('AccessToken',''))" 2>/dev/null || true)
+
+if [ -n "$JF_API_KEY" ]; then
+    add_jellyfin_connection() {
+        local svc_name="$1" svc_port="$2" svc_key="$3"
+        EXISTING_JF=$(curl -s "http://localhost:$svc_port/api/v3/notification" \
+            -H "X-Api-Key: $svc_key" | python3 -c "
+import sys,json
+print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'MediaBrowser']))
+" 2>/dev/null)
+        if [ "$EXISTING_JF" = "0" ]; then
+            curl -s -X POST "http://localhost:$svc_port/api/v3/notification" \
+                -H "X-Api-Key: $svc_key" \
+                -H "Content-Type: application/json" \
+                -d "{
+                    \"name\": \"Jellyfin\",
+                    \"implementation\": \"MediaBrowser\",
+                    \"configContract\": \"MediaBrowserSettings\",
+                    \"onDownload\": true,
+                    \"onUpgrade\": true,
+                    \"onMovieDelete\": true,
+                    \"onMovieFileDelete\": true,
+                    \"onSeriesDelete\": true,
+                    \"onEpisodeFileDelete\": true,
+                    \"fields\": [
+                        {\"name\": \"host\", \"value\": \"jellyfin\"},
+                        {\"name\": \"port\", \"value\": 8096},
+                        {\"name\": \"useSsl\", \"value\": false},
+                        {\"name\": \"apiKey\", \"value\": \"$JF_API_KEY\"},
+                        {\"name\": \"notify\", \"value\": false},
+                        {\"name\": \"updateLibrary\", \"value\": true}
+                    ]
+                }" >/dev/null
+            log "$svc_name → Jellyfin library sync enabled"
+        else
+            log "$svc_name → Jellyfin already connected (skipped)"
+        fi
+    }
+    add_jellyfin_connection "Radarr" "7878" "$RADARR_KEY"
+    add_jellyfin_connection "Sonarr" "8989" "$SONARR_KEY"
 fi
 
 # ─────────────────────────────────────────────
