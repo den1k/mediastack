@@ -35,6 +35,8 @@ def send_telegram(text):
 
 
 def format_size(b):
+    if b <= 0:
+        return "unknown"
     for unit in ["B", "KB", "MB", "GB"]:
         if abs(b) < 1024:
             return f"{b:.1f} {unit}"
@@ -129,6 +131,7 @@ def check_milestones():
                 f"<b>Services:</b>\n"
                 f"• Jellyfin: http://{LOCAL_IP}:8096\n"
                 f"• Radarr: http://{LOCAL_IP}:7878\n"
+                f"• Sonarr: http://{LOCAL_IP}:8989\n"
                 f"• qBittorrent: http://{LOCAL_IP}:8080\n"
                 f"• Prowlarr: http://{LOCAL_IP}:9696")
             log.info(f"Notified: started — {name}")
