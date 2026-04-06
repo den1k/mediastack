@@ -91,10 +91,12 @@ services:
       # ── LOCAL TESTING ──
       - ./config/qbittorrent:/config
       - ./media/movies:/movies
+      - ./media/downloads:/downloads
       - ./media/tv:/tv
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/qbittorrent:/config
       # - /volume1/media/movies:/movies
+      # - /volume1/media/downloads:/downloads
       # - /volume1/media/tv:/tv
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
@@ -173,11 +175,11 @@ services:
       # ── LOCAL TESTING ──
       - ./config/sonarr:/config
       - ./media/tv:/tv
-      - ./media/movies:/movies
+      - ./media/downloads:/downloads
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/sonarr:/config
       # - /volume1/media/tv:/tv
-      # - /volume1/media/movies:/movies
+      # - /volume1/media/downloads:/downloads
     networks:
       - mediastack
     labels:

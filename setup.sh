@@ -112,7 +112,7 @@ if [ -n "$QB_COOKIE" ]; then
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
         -d "category=radarr&savePath=/movies" >/dev/null 2>&1 || true
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
-        -d "category=sonarr&savePath=/tv/incoming" >/dev/null 2>&1 || true
+        -d "category=sonarr&savePath=/downloads" >/dev/null 2>&1 || true
 
     log "qBittorrent configured (password: $MEDIA_PASS, no seeding)"
 else
