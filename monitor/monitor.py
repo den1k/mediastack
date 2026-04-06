@@ -183,6 +183,9 @@ def check_url(url, timeout=10):
         req = urllib.request.Request(url)
         urllib.request.urlopen(req, timeout=timeout)
         return True
+    except urllib.error.HTTPError:
+        # Any HTTP response (even 403) means the service is up
+        return True
     except Exception:
         return False
 

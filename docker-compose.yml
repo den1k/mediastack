@@ -90,10 +90,10 @@ services:
     volumes:
       # ── LOCAL TESTING ──
       - ./config/qbittorrent:/config
-      - ./media/downloads:/downloads
+      - ./media/movies:/movies
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/qbittorrent:/config
-      # - /volume1/media/downloads:/downloads
+      # - /volume1/media/movies:/movies
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
@@ -141,11 +141,9 @@ services:
     volumes:
       # ── LOCAL TESTING ──
       - ./config/radarr:/config
-      - ./media/downloads:/downloads
       - ./media/movies:/movies
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/radarr:/config
-      # - /volume1/media/downloads:/downloads
       # - /volume1/media/movies:/movies
     networks:
       - mediastack
@@ -174,12 +172,10 @@ services:
       - ./config/jellyfin:/config
       - ./config/jellyfin/cache:/cache
       - ./media/movies:/media/movies:ro
-      - ./media/downloads:/media/downloads:ro
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume1/docker/mediastack/config/jellyfin:/config
       # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
       # - /volume1/media/movies:/media/movies:ro
-      # - /volume1/media/downloads:/media/downloads:ro
     # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
     # devices:
     #   - /dev/dri:/dev/dri

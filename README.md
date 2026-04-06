@@ -8,31 +8,35 @@ Text a movie title on Telegram → auto-download via VPN → stream on Jellyfin.
 You (Telegram)
   │
   ├─→ /movie Interstellar
-  │     └─→ Bot searches Radarr → shows results → you pick one
+  │     └─→ Searcharr searches Radarr → shows results with posters → you pick one
   │
   ├─→ Radarr finds torrents via Prowlarr indexers
   │     └─→ Sends to qBittorrent (routed through VPN)
   │
-  ├─→ Bot notifies you:
+  ├─→ Monitor notifies you on Telegram:
   │     📥 "Download started"
   │     ▶️ "Ready to stream" (at 5%)
+  │     ⏳ "Still downloading" (at 10 min)
   │     ✅ "Download complete"
+  │     🔴 "Service is down" (health alerts)
   │
-  └─→ Watch on Jellyfin (even while downloading)
+  └─→ Watch on Jellyfin (even while downloading — sequential download)
 ```
 
 ## Services
 
 | Service | What it does | Port |
 |---------|-------------|------|
-| **Gluetun** | VPN gateway with kill-switch. Only qBittorrent routes through it. Uses WireGuard (Surfshark). | — |
-| **qBittorrent** | Torrent download client. Sequential download enabled so you can stream while downloading. | 8080 |
-| **Radarr** | Movie manager. Monitors wanted movies, searches indexers every 6 hours, sends downloads to qBittorrent, organizes completed files. | 7878 |
-| **Prowlarr** | Indexer manager. Provides torrent search across multiple sites (Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents). Auto-syncs to Radarr. | 9696 |
-| **Jellyfin** | Media server for streaming. Shows both completed movies and in-progress downloads. Direct play preferred. | 8096 |
-| **Bot** | Custom Telegram bot. Search/add movies (`/movie`), check downloads (`/downloads`), auto-notifications at 0%/5%/100%. | — |
+| **Gluetun** | VPN gateway with kill-switch (WireGuard/Surfshark). Only qBittorrent routes through it. | — |
+| **qBittorrent** | Torrent client. Sequential download + first/last piece priority so you can stream while downloading. | 8080 |
+| **Radarr** | Movie manager. Monitors wanted movies, searches indexers every 6 hours, sends downloads to qBittorrent, renames completed files in-place. HD-1080p quality profile with 5.1/Atmos audio preference. | 7878 |
+| **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr. | 9696 |
+| **Jellyfin** | Media server for streaming. Movies are playable while still downloading (sequential download). Direct play preferred, optional Intel Quick Sync transcoding. | 8096 |
+| **Searcharr** | Telegram bot for movie search. Rich results with poster images. `/movie <title>` to search, tap to add. | — |
+| **Monitor** | Download progress tracker. Sends Telegram notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. | — |
+| **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
 
-## Setup
+## Local Setup (Testing on Your Computer)
 
 ### Prerequisites
 - Docker + Docker Compose
@@ -44,142 +48,307 @@ You (Telegram)
 
 ```bash
 cp .env.example .env
-# Edit .env with your values (VPN keys, Telegram token, chat ID)
+# Edit .env with your values
 
-docker compose up -d
+docker compose up -d --build
 ./setup.sh
 ```
 
-That's it. The setup script configures everything automatically:
-- qBittorrent password, download paths, sequential download
-- Radarr root folder, download client, quality profile (HD-1080p, prefer 5.1/Atmos), Telegram notifications
-- Prowlarr → Radarr connection + 5 public torrent indexers
-- Jellyfin setup wizard, admin user, Movies library (completed + in-progress)
-- Telegram bot commands, startup notification
-- VPN verification
+The setup script configures everything automatically and is idempotent (safe to re-run).
 
-### .env Variables
+## Synology DS220+ Deployment
 
-| Variable | Description |
-|----------|-------------|
-| `PUID` / `PGID` | User/group ID for file permissions |
-| `TZ` | Timezone (e.g. `America/New_York`) |
-| `VPN_SERVICE_PROVIDER` | VPN provider (`surfshark`) |
-| `VPN_TYPE` | `wireguard` (preferred) or `openvpn` |
-| `WIREGUARD_PRIVATE_KEY` | From Surfshark manual setup |
-| `WIREGUARD_ADDRESSES` | From Surfshark .conf file (e.g. `10.14.0.2/16`) |
-| `SERVER_COUNTRIES` | VPN server country (e.g. `Netherlands`) |
-| `MEDIA_USER` / `MEDIA_PASS` | Shared login for all web UIs |
-| `TELEGRAM_BOT_TOKEN` | From @BotFather |
-| `TELEGRAM_CHAT_ID` | Your numeric chat ID |
-| `RADARR_API_KEY` | Auto-filled by setup.sh |
-| `LAN_SUBNET` | Your local network (e.g. `192.168.1.0/24`) |
+### Prerequisites
 
-## Usage
+1. **Container Manager** installed from Package Center
+2. **SSH enabled**: DSM → Control Panel → Terminal & SNMP → Enable SSH
+3. **User home enabled**: DSM → Control Panel → User & Group → Advanced → Enable user home service
 
-### Telegram Bot Commands
+### Step-by-Step NAS Deployment
 
-| Command | Description |
-|---------|-------------|
-| `/movie <title>` | Search and add a movie |
-| `/downloads` | Show active downloads with progress bars |
-| `/help` | Show available commands |
-| Any text | Treated as a movie search |
+#### 1. Set up SSH access
 
-### Download Notifications
+From your computer:
+```bash
+ssh-copy-id <your-dsm-user>@<nas-ip-or-hostname>
+```
 
-The bot automatically sends Telegram messages:
-- **📥 Download started** — with file size
-- **▶️ Ready to stream** — at 5% (enough for sequential playback on Jellyfin)
-- **✅ Download complete** — movie is fully available
+Then copy your key to root (needed for Docker):
+```bash
+ssh -t <your-dsm-user>@<nas-ip> "sudo sh -c 'mkdir -p /root/.ssh && cp /var/services/homes/<your-dsm-user>/.ssh/authorized_keys /root/.ssh/authorized_keys'"
+```
 
-### Quality Profile
+Verify: `ssh root@<nas-ip> echo "ok"`
 
-Movies are downloaded as **1080p** with a preference for good audio:
+#### 2. Create the TUN device (required for VPN)
+
+Synology doesn't have `/dev/net/tun` by default. Create it and make it persist across reboots:
+
+```bash
+ssh root@<nas-ip> 'mkdir -p /dev/net && mknod /dev/net/tun c 10 200 && chmod 600 /dev/net/tun'
+```
+
+Create a boot script so it survives reboots:
+```bash
+ssh root@<nas-ip> 'cat > /usr/local/etc/rc.d/tun.sh << "EOF"
+#!/bin/sh
+if [ ! -c /dev/net/tun ]; then
+    mkdir -p /dev/net
+    mknod /dev/net/tun c 10 200
+    chmod 600 /dev/net/tun
+fi
+EOF
+chmod +x /usr/local/etc/rc.d/tun.sh'
+```
+
+#### 3. Create directories
+
+Adjust `volume1`/`volume2` to match your NAS:
+```bash
+ssh root@<nas-ip> '
+VOLUME=/volume2
+mkdir -p $VOLUME/docker/mediastack/config/{gluetun,qbittorrent,radarr,prowlarr,jellyfin/cache,searcharr/data,searcharr/logs}
+mkdir -p $VOLUME/docker/mediastack/monitor
+mkdir -p $VOLUME/media/movies
+'
+```
+
+#### 4. Copy project files
+
+No git on Synology, so copy files directly:
+```bash
+NAS=root@<nas-ip>
+DEST=/volume2/docker/mediastack
+
+for f in .env.example docker-compose.yml setup.sh README.md; do
+    cat $f | ssh $NAS "cat > $DEST/$f"
+done
+cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
+cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
+cat config/searcharr/settings.py | ssh $NAS "cat > $DEST/config/searcharr/settings.py"
+ssh $NAS "chmod +x $DEST/setup.sh"
+```
+
+#### 5. Create .env and switch volume paths
+
+```bash
+ssh root@<nas-ip> 'cd /volume2/docker/mediastack && cp .env.example .env'
+# Edit .env on the NAS with your values (vi, nano, or File Station)
+```
+
+Switch docker-compose.yml to NAS paths (replace `volume1` with your volume):
+```bash
+ssh root@<nas-ip> "cd /volume2/docker/mediastack && sed -i \
+  -e 's|^\( *\)- \./config/|#\1- ./config/|' \
+  -e 's|^\( *\)- \./media/|#\1- ./media/|' \
+  -e 's|# - /volume1/|- /volume2/|g' \
+  docker-compose.yml"
+```
+
+#### 6. Set permissions
+
+Find your PUID/PGID (run `id <your-dsm-user>` — typically `uid=1026 gid=100`):
+```bash
+ssh root@<nas-ip> 'chown -R 1026:100 /volume2/docker/mediastack/config /volume2/media && chmod -R 755 /volume2/docker/mediastack/config'
+```
+
+#### 7. Start and configure
+
+```bash
+ssh root@<nas-ip> 'cd /volume2/docker/mediastack && /usr/local/bin/docker compose up -d --build'
+ssh root@<nas-ip> 'cd /volume2/docker/mediastack && PATH="/usr/local/bin:$PATH" bash setup.sh'
+```
+
+#### 8. Verify
+
+Services should be accessible at:
+
+| Service | URL |
+|---------|-----|
+| Radarr | `http://<nas-ip>:7878` |
+| qBittorrent | `http://<nas-ip>:8080` |
+| Prowlarr | `http://<nas-ip>:9696` |
+| Jellyfin | `http://<nas-ip>:8096` |
+
+Login for all: `MEDIA_USER` / `MEDIA_PASS` from your `.env`
+
+Telegram bot: send `/start <MEDIA_PASS>` then `/movie <title>`
+
+### Updating the NAS After Repo Changes
+
+No git on Synology, so re-copy changed files and restart:
+
+```bash
+NAS=root@<nas-ip>
+DEST=/volume2/docker/mediastack
+
+# Copy updated files (only the ones that changed)
+cat docker-compose.yml | ssh $NAS "cat > $DEST/docker-compose.yml"
+cat setup.sh | ssh $NAS "cat > $DEST/setup.sh && chmod +x $DEST/setup.sh"
+cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
+
+# Rebuild and re-run setup
+ssh $NAS "cd $DEST && /usr/local/bin/docker compose up -d --build"
+ssh $NAS "cd $DEST && PATH=/usr/local/bin:\$PATH bash setup.sh"
+```
+
+Or create a deploy script on your computer:
+```bash
+#!/bin/bash
+NAS=root@<nas-ip>
+DEST=/volume2/docker/mediastack
+
+echo "Deploying to NAS..."
+for f in docker-compose.yml setup.sh README.md .env.example; do
+    cat "$f" | ssh $NAS "cat > $DEST/$f"
+done
+cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
+cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
+cat config/searcharr/settings.py | ssh $NAS "cat > $DEST/config/searcharr/settings.py"
+ssh $NAS "chmod +x $DEST/setup.sh"
+ssh $NAS "cd $DEST && /usr/local/bin/docker compose up -d --build"
+ssh $NAS "cd $DEST && PATH=/usr/local/bin:\$PATH bash setup.sh"
+echo "Done!"
+```
+
+Note: Watchtower handles Docker image updates (Radarr, Jellyfin, etc.) automatically every Sunday at 4 AM. The deploy script is only needed when you change project files (docker-compose.yml, setup.sh, monitor.py, settings.py).
+
+### Hardware Transcoding (Optional)
+
+The DS220+ has Intel Celeron J4025 with Quick Sync. To enable:
+
+1. Uncomment in `docker-compose.yml`:
+   ```yaml
+   devices:
+     - /dev/dri:/dev/dri
+   ```
+2. In Jellyfin → Dashboard → Playback → Transcoding: select VAAPI or QSV
+3. Restart Jellyfin
+
+### Reboot Resilience
+
+- All containers have `restart: unless-stopped` — they auto-start after NAS reboot or crash
+- The TUN device boot script (`/usr/local/etc/rc.d/tun.sh`) ensures VPN works after reboot
+- Watchtower handles image updates, Container Manager shows status in DSM
+
+## .env Variables
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `PUID` | User ID for file permissions | `1026` (Synology) or `1000` (Linux) |
+| `PGID` | Group ID | `100` (Synology) or `1000` (Linux) |
+| `TZ` | Timezone | `America/New_York` |
+| `VPN_SERVICE_PROVIDER` | VPN provider | `surfshark` |
+| `VPN_TYPE` | VPN protocol | `wireguard` |
+| `WIREGUARD_PRIVATE_KEY` | From Surfshark manual setup page | Base64 string |
+| `WIREGUARD_ADDRESSES` | From Surfshark .conf file | `10.14.0.2/16` |
+| `SERVER_COUNTRIES` | VPN server location | `United States` |
+| `MEDIA_USER` | Shared login username for all services + Telegram bot password | `admin` |
+| `MEDIA_PASS` | Shared login password | `mediastack2026` |
+| `TELEGRAM_BOT_TOKEN` | From @BotFather | `123456:ABC-DEF` |
+| `TELEGRAM_CHAT_ID` | From @userinfobot | `123456789` |
+| `RADARR_API_KEY` | Auto-filled by setup.sh | Leave empty |
+| `LAN_SUBNET` | Your local network CIDR | `192.168.1.0/24` |
+
+## Network Design
+
+- **Only qBittorrent** routes through Gluetun VPN (`network_mode: service:gluetun`)
+- All other services run on the `mediastack` Docker bridge network
+- Gluetun firewall: `FIREWALL_INPUT_PORTS=8080` (qBittorrent WebUI), `FIREWALL_VPN_INPUT_PORTS=6881` (torrent traffic)
+- `FIREWALL_OUTBOUND_SUBNETS` allows Radarr on the LAN to reach qBittorrent through Gluetun
+- Radarr connects to qBittorrent using host `gluetun` (they share a network namespace)
+
+## Quality Profile
+
+Movies are downloaded as **HD-1080p** with good audio preference:
 - Allowed: WEBDL-1080p, WEBRip-1080p, Bluray-1080p, Remux-1080p
 - Cutoff: Bluray-1080p (upgrades allowed)
 - Custom format: +100 score for 5.1, 7.1, DTS-HD MA, TrueHD, Dolby Atmos
 - Sequential download + first/last piece priority (stream while downloading)
 
-### Web UIs
+## Telegram Bot
 
-All services share the same login (set via `MEDIA_USER` / `MEDIA_PASS` in `.env`):
+**Searcharr** handles movie search with rich poster images:
 
-| Service | URL |
+| Command | Description |
+|---------|-------------|
+| `/start <password>` | Register (one-time, password = `MEDIA_PASS`) |
+| `/movie <title>` | Search and add a movie |
+| `/help` | Show available commands |
+
+**Monitor** sends automatic notifications (no commands needed):
+- 📥 Download started (with file size)
+- ▶️ Ready to stream (at 5% — enough for sequential playback)
+- ⏳ Still downloading (after 10 minutes)
+- ✅ Download complete
+- 🔴 Service down alert (after 30s of downtime)
+- ✅ Service recovered
+
+## Troubleshooting
+
+### Synology-Specific Issues
+
+| Problem | Cause | Fix |
+|---------|-------|-----|
+| `error gathering device information... /dev/net/tun: no such file or directory` | TUN device missing (happens after reboot if boot script not set up) | `mkdir -p /dev/net && mknod /dev/net/tun c 10 200 && chmod 600 /dev/net/tun` |
+| `Could not create required directory '/config/.cache/qBittorrent'` | Permissions mismatch | `chown -R <PUID>:<PGID> /volume2/docker/mediastack/config && chmod -R 755 /volume2/docker/mediastack/config` |
+| `docker: command not found` | Docker not in PATH on Synology | Use full path: `/usr/local/bin/docker` |
+| `sudo: a terminal is required to read the password` | Can't use sudo non-interactively | SSH as root instead, or use `ssh -t` for interactive sudo |
+| qBittorrent WebUI unreachable from host | Port mapped but CSRF blocking | Access via `http://<nas-ip>:8080`, ensure `FIREWALL_INPUT_PORTS=8080` in Gluetun |
+| Searcharr crash loop: `'NoneType' ... 'startswith'` | Stale RADARR_API_KEY — Searcharr started before setup.sh updated .env | `docker compose up -d --force-recreate searcharr` after setup.sh completes |
+| False "service down" alerts from monitor | Health check getting HTTP 403 from qBittorrent CSRF protection | Fixed in monitor.py — any HTTP response (including 403) = service is up |
+
+### General Issues
+
+| Problem | Fix |
 |---------|-----|
-| Radarr | `http://<host>:7878` |
-| qBittorrent | `http://<host>:8080` |
-| Prowlarr | `http://<host>:9696` |
-| Jellyfin | `http://<host>:8096` |
-
-## Synology DS220+ Deployment
-
-### Create Folders
-
-```bash
-mkdir -p /volume1/docker/mediastack/config/{gluetun,qbittorrent,radarr,prowlarr,jellyfin/cache}
-mkdir -p /volume1/media/{movies,downloads}
-chown -R 1026:100 /volume1/docker/mediastack/ /volume1/media/
-```
-
-### Update Volume Paths
-
-In `docker-compose.yml`, comment out the `./` paths and uncomment the `/volume1/...` paths.
-
-### Import into Container Manager
-
-1. Upload files to `/volume1/docker/mediastack/`
-2. Container Manager → Project → Create → path: `/volume1/docker/mediastack`
-3. Run `./setup.sh` via SSH
-
-### Hardware Transcoding
-
-The DS220+ has Intel Quick Sync. Uncomment in `docker-compose.yml`:
-```yaml
-devices:
-  - /dev/dri:/dev/dri
-```
-Then enable VAAPI or QSV in Jellyfin → Dashboard → Playback → Transcoding.
-
-## Network Design
-
-- **Only qBittorrent** routes through Gluetun VPN (`network_mode: service:gluetun`)
-- All other services run on the normal Docker bridge network (`mediastack`)
-- Gluetun firewall allows qBittorrent WebUI (port 8080) and torrent traffic (port 6881) from LAN
-- `FIREWALL_OUTBOUND_SUBNETS` allows Radarr to reach qBittorrent through Gluetun
-
-## Idempotent Setup
-
-`setup.sh` is safe to run multiple times. It skips already-configured steps:
-```
-[✓] Radarr → root folder already configured (skipped)
-[✓] Radarr → download client already configured (skipped)
-[✓] Prowlarr → 5 indexers already configured (skipped)
-[✓] Jellyfin → already set up (skipped)
-```
+| VPN not connecting | `docker compose logs gluetun` — check WireGuard key, server country |
+| Radarr can't reach qBittorrent | Download client host must be `gluetun`, not `localhost` or `qbittorrent` |
+| Jellyfin not showing movie | Trigger library scan: Dashboard → Libraries → Scan All. File may still be downloading. |
+| Permissions errors | PUID/PGID must match across all containers. On Synology, typically `1026:100`. |
+| Telegram bot not responding | Check `docker compose logs searcharr` — usually stale API key, fix with `--force-recreate` |
 
 ## Common Commands
 
 ```bash
-docker compose up -d              # Start
-docker compose down               # Stop
-docker compose logs bot -f        # Bot logs
-docker compose logs gluetun -f    # VPN logs
-docker compose up -d --build bot  # Rebuild bot after code changes
+# On Synology, prefix with /usr/local/bin/ or set PATH
+export PATH="/usr/local/bin:$PATH"
+
+docker compose up -d              # Start all
+docker compose down               # Stop all
+docker compose logs <service> -f  # View logs (gluetun, radarr, searcharr, monitor, etc.)
+docker compose up -d --build      # Rebuild after code changes (monitor)
+docker compose up -d --force-recreate searcharr  # Fix stale env vars
 ./setup.sh                        # Re-run setup (idempotent)
 
 # Verify VPN
 docker exec gluetun wget -qO- https://api.ipify.org
 docker exec qbittorrent curl -sf https://api.ipify.org
 
-# Update all images
+# Update all images manually
 docker compose pull && docker compose up -d
 ```
 
-## DS220+ Tips
+## AI Assistant Notes
 
-- **RAM**: Upgrade to 6 GB. Stock 2 GB is tight for this stack.
-- **Permissions**: #1 cause of issues. Verify PUID/PGID match across all containers.
-- **Radarr download client host**: Use `gluetun`, not `localhost` or `qbittorrent`.
-- **VPN not connecting**: Check `docker compose logs gluetun` for auth errors.
-- **qBittorrent unreachable**: Ensure `FIREWALL_INPUT_PORTS=8080` is set in Gluetun.
+When helping deploy or debug this stack:
+
+1. **SSH access**: Root SSH is required for Docker on Synology. User SSH key must be copied to `/root/.ssh/authorized_keys`. Docker binary is at `/usr/local/bin/docker`.
+
+2. **File transfer**: Synology may not have `scp`/`sftp` subsystem enabled. Use `cat file | ssh root@nas "cat > /path/file"` instead.
+
+3. **No git on Synology**: Copy files individually via SSH pipe. For updates, only copy changed files then `docker compose up -d --build`.
+
+4. **TUN device**: Must exist at `/dev/net/tun` before Gluetun starts. Create it and install the boot script at `/usr/local/etc/rc.d/tun.sh`.
+
+5. **Permissions**: Synology default user is typically `uid=1026 gid=100`. All config and media dirs must be owned by this user. Run `chown -R 1026:100` and `chmod -R 755` on config dirs after creation.
+
+6. **PATH**: Docker commands need `/usr/local/bin/` prefix on Synology. When running setup.sh, use `PATH="/usr/local/bin:$PATH" bash setup.sh`.
+
+7. **Volume paths**: The compose file has dual paths (local `./` and Synology `/volume*/`). Use `sed` to switch: comment out `./` lines, uncomment `/volume*/` lines, replacing `volume1` with the correct volume number.
+
+8. **Searcharr timing**: Searcharr will crash-loop if it starts before setup.sh populates the Radarr API key. The setup script handles this with `--force-recreate`, but you may need to run it manually if the timing is off.
+
+9. **Health check false positives**: qBittorrent returns HTTP 403 for unauthenticated API requests due to CSRF protection. The monitor treats any HTTP response (including 403) as "service is up" — only connection failures trigger alerts.
+
+10. **Deploy flow**: `copy files → docker compose up -d --build → setup.sh`. The setup script is idempotent and skips already-configured services.

@@ -105,11 +105,11 @@ fi
 if [ -n "$QB_COOKIE" ]; then
     # Set permanent password and preferences
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
-        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/downloads\",\"dht\":true,\"pex\":true,\"lsd\":true}" >/dev/null
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true}" >/dev/null
 
-    # Create radarr category
+    # Create radarr category — downloads go directly to /movies (no separate downloads folder)
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
-        -d "category=radarr&savePath=/downloads/radarr" >/dev/null 2>&1 || true
+        -d "category=radarr&savePath=/movies" >/dev/null 2>&1 || true
 
     log "qBittorrent configured (password: $MEDIA_PASS)"
 else
@@ -127,6 +127,19 @@ if [ -z "$PROWLARR_KEY" ]; then err "Could not get Prowlarr API key"; exit 1; fi
 
 log "Radarr API key:  $RADARR_KEY"
 log "Prowlarr API key: $PROWLARR_KEY"
+
+# Verify Radarr API is actually responding (not just the web UI)
+info "Waiting for Radarr API..."
+for _try in $(seq 1 20); do
+    API_OK=$(curl -sf http://localhost:7878/api/v3/system/status -H "X-Api-Key: $RADARR_KEY" -o /dev/null -w "%{http_code}" 2>/dev/null || true)
+    [ "$API_OK" = "200" ] && break
+    sleep 3
+done
+if [ "$API_OK" = "200" ]; then
+    log "Radarr API ready"
+else
+    err "Radarr API not responding (HTTP $API_OK)"
+fi
 
 # Update .env with current Radarr API key (always sync to running instance)
 if grep -q "^RADARR_API_KEY=" "$SCRIPT_DIR/.env" 2>/dev/null; then
@@ -267,6 +280,45 @@ print(json.dumps(p))
     log "Radarr → HD-1080p profile: upgrade enabled, cutoff=Bluray-1080p, prefer 5.1/Atmos"
 else
     log "Radarr → HD-1080p profile already configured (skipped)"
+fi
+
+# ─────────────────────────────────────────────
+# 4d. Radarr — Set quality size limits (MB per minute of runtime)
+#   WEBDL/WEBRip-1080p: max ~6 GB for a 2hr movie
+#   Bluray-1080p: max ~12 GB
+#   Remux-1080p: max ~18 GB
+# ─────────────────────────────────────────────
+update_quality_size() {
+    local qd_id="$1" min_size="$2" pref_size="$3" max_size="$4"
+    CURRENT=$(curl -s "http://localhost:7878/api/v3/qualitydefinition/$qd_id" -H "X-Api-Key: $RADARR_KEY")
+    NEEDS_UPDATE=$(echo "$CURRENT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print('yes' if d.get('maxSize') is None or d.get('maxSize',0) != $max_size else 'no')
+" 2>/dev/null)
+    if [ "$NEEDS_UPDATE" = "yes" ]; then
+        echo "$CURRENT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+d['minSize']=$min_size; d['preferredSize']=$pref_size; d['maxSize']=$max_size
+print(json.dumps(d))
+" | curl -s -X PUT "http://localhost:7878/api/v3/qualitydefinition/$qd_id" \
+            -H "X-Api-Key: $RADARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
+        return 0
+    fi
+    return 1
+}
+
+SIZES_UPDATED=0
+update_quality_size 20 2 15 50 && SIZES_UPDATED=1   # WEBDL-1080p
+update_quality_size 21 2 15 50 && SIZES_UPDATED=1   # WEBRip-1080p
+update_quality_size 22 5 50 100 && SIZES_UPDATED=1  # Bluray-1080p
+update_quality_size 23 5 80 150 && SIZES_UPDATED=1  # Remux-1080p
+
+if [ "$SIZES_UPDATED" = "1" ]; then
+    log "Radarr → quality size limits set (WEBDL max ~6GB, Bluray max ~12GB, Remux max ~18GB)"
+else
+    log "Radarr → quality size limits already configured (skipped)"
 fi
 
 # ─────────────────────────────────────────────
@@ -543,10 +595,10 @@ if [ "$JELLYFIN_SETUP" = "False" ]; then
                     "SaveLocalMetadata": false,
                     "PreferredMetadataLanguage": "en",
                     "MetadataCountryCode": "US",
-                    "PathInfos": [{"Path": "/media/movies"}, {"Path": "/media/downloads"}]
+                    "PathInfos": [{"Path": "/media/movies"}]
                 }
             }' >/dev/null
-        log "Jellyfin → Movies library added (completed + in-progress downloads)"
+        log "Jellyfin → Movies library added (/media/movies)"
     else
         warn "Jellyfin → could not authenticate to add library (add manually at :8096)"
     fi
@@ -588,7 +640,7 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         }' >/dev/null 2>&1
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
         -H "Content-Type: application/json" \
-        -d '{"description": "Movie download bot. Send /start open to register, then /movie to search and add movies."}' >/dev/null 2>&1
+        -d "{\"description\": \"Movie download bot. Send /start $MEDIA_PASS to register, then /movie to search and add movies.\"}" >/dev/null 2>&1
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
         -H "Content-Type: application/json" \
         -d '{"short_description": "Search, download, and stream movies"}' >/dev/null 2>&1
@@ -596,12 +648,20 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
 
     # Send startup message
     if [ -n "$TELEGRAM_CHAT_ID" ]; then
+        # Detect local IP (hostname -I doesn't work on Synology)
+        LOCAL_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
+
         MSG="🎬 <b>Media Stack is ready!</b>\n\n"
         MSG="${MSG}<b>Commands:</b>\n"
         MSG="${MSG}/movie — search and add a movie\n"
         MSG="${MSG}/help — show commands\n\n"
         MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
-        MSG="${MSG}<b>Tip:</b> Register first with /start open"
+        MSG="${MSG}<b>Services:</b>\n"
+        MSG="${MSG}• Jellyfin: http://${LOCAL_IP}:8096\n"
+        MSG="${MSG}• Radarr: http://${LOCAL_IP}:7878\n"
+        MSG="${MSG}• qBittorrent: http://${LOCAL_IP}:8080\n"
+        MSG="${MSG}• Prowlarr: http://${LOCAL_IP}:9696\n\n"
+        MSG="${MSG}<b>Tip:</b> Register first with /start ${MEDIA_PASS}"
         curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
             -H "Content-Type: application/json" \
             -d "{\"chat_id\": \"$TELEGRAM_CHAT_ID\", \"text\": \"$MSG\", \"parse_mode\": \"HTML\"}" >/dev/null 2>&1
@@ -660,6 +720,6 @@ if [ -z "$TELEGRAM_CHAT_ID" ]; then
     echo ""
 fi
 echo "  Try it:"
-echo "    1. Send /start open to your Telegram bot"
+echo "    1. Send /start $MEDIA_PASS to your Telegram bot"
 echo "    2. Send /movie Interstellar"
 echo ""
