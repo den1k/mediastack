@@ -229,7 +229,7 @@ Plex gates hardware transcoding behind a paid Plex Pass subscription. Without Pl
 2. In Plex → Settings → Transcoder: enable "Use hardware acceleration when available"
 3. Restart Plex (`docker compose restart plex`)
 
-If you don't have Plex Pass and need free hardware transcoding, swap back to Jellyfin by reversing the comment-out in `docker-compose.yml` (the disabled Jellyfin block has the same `/dev/dri` device line).
+If you don't have Plex Pass and need free hardware transcoding, swap back to Jellyfin: (1) in `docker-compose.yml`, uncomment the disabled Jellyfin block and comment out the Plex block, (2) in the `monitor` service env, swap `PLEX_URL`/`PLEX_TOKEN` for `JELLYFIN_URL=http://jellyfin:8096`, (3) restore the Jellyfin code in `monitor/monitor.py` with `git checkout 973c2bc^ -- monitor/monitor.py` (the commit before the Plex rewrite). The disabled Jellyfin block in `docker-compose.yml` has the same `/dev/dri` device line ready to uncomment.
 
 ### Reboot Resilience
 
