@@ -65,7 +65,7 @@ if [ -z "$PLEX_CLAIM" ]; then
     if [ -n "$PLEX_CLAIM" ]; then
         # Persist to .env so docker compose picks it up on next up
         if grep -q '^PLEX_CLAIM=' "$SCRIPT_DIR/.env"; then
-            sed -i.bak "s|^PLEX_CLAIM=.*|PLEX_CLAIM=$PLEX_CLAIM|" "$SCRIPT_DIR/.env" && rm "$SCRIPT_DIR/.env.bak"
+            sed -i.bak "s|^PLEX_CLAIM=.*|PLEX_CLAIM=$PLEX_CLAIM|" "$SCRIPT_DIR/.env" && rm -f "$SCRIPT_DIR/.env.bak"
         else
             echo "PLEX_CLAIM=$PLEX_CLAIM" >> "$SCRIPT_DIR/.env"
         fi
@@ -757,7 +757,7 @@ if [ -z "$PLEX_TOKEN" ]; then
     if [ -n "$PLEX_TOKEN" ]; then
         # Persist to .env
         if grep -q '^PLEX_TOKEN=' "$SCRIPT_DIR/.env"; then
-            sed -i.bak "s|^PLEX_TOKEN=.*|PLEX_TOKEN=$PLEX_TOKEN|" "$SCRIPT_DIR/.env" && rm "$SCRIPT_DIR/.env.bak"
+            sed -i.bak "s|^PLEX_TOKEN=.*|PLEX_TOKEN=$PLEX_TOKEN|" "$SCRIPT_DIR/.env" && rm -f "$SCRIPT_DIR/.env.bak"
         else
             echo "PLEX_TOKEN=$PLEX_TOKEN" >> "$SCRIPT_DIR/.env"
         fi
