@@ -421,7 +421,11 @@ git commit -m "Replace Jellyfin scan/health/text with Plex in monitor.py"
 
 ---
 
-## Task 4: Update notification text in `monitor/bot.py`
+## Task 4: ~~Update notification text in `monitor/bot.py`~~ — REMOVED
+
+**This task was removed during execution.** Discovery: `monitor/bot.py` is in `.gitignore` (line 12) and is not copied by `monitor/Dockerfile` (only `monitor.py` is). The file is local-only — likely an experimental/alternate version on the developer's machine, not part of the deployed system. No git changes are needed. Skip this task entirely.
+
+**Original (now-skipped) instructions kept below for historical record:**
 
 **Files:**
 - Modify: `monitor/bot.py`
@@ -974,7 +978,7 @@ The plan covers every section of the spec:
 | monitor.py — call site renames | Task 3, Step 3 |
 | monitor.py — notification text | Task 3, Steps 4–6 |
 | monitor.py — health check | Task 3, Step 8 |
-| bot.py — notification text | Task 4 |
+| ~~bot.py — notification text~~ | ~~Task 4~~ — removed during execution; bot.py is gitignored and not part of the deployed monitor service |
 | README — all targeted swaps | Task 6 |
 | Manual smoke test | Task 7 |
 
