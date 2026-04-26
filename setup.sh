@@ -51,6 +51,30 @@ MEDIA_USER="${MEDIA_USER:-admin}"
 MEDIA_PASS="${MEDIA_PASS:-mediastack2026}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 
+# ─────────────────────────────────────────────
+# Plex claim token — interactive prompt if missing
+# ─────────────────────────────────────────────
+PLEX_CLAIM="${PLEX_CLAIM:-}"
+if [ -z "$PLEX_CLAIM" ]; then
+    echo ""
+    warn "PLEX_CLAIM is not set in .env"
+    echo "  Get a fresh claim token from: https://plex.tv/claim"
+    echo "  (Token expires 4 minutes after generation — do this now.)"
+    echo ""
+    read -r -p "  Paste your claim token (or press Enter to skip Plex setup): " PLEX_CLAIM
+    if [ -n "$PLEX_CLAIM" ]; then
+        # Persist to .env so docker compose picks it up on next up
+        if grep -q '^PLEX_CLAIM=' "$SCRIPT_DIR/.env"; then
+            sed -i.bak "s|^PLEX_CLAIM=.*|PLEX_CLAIM=$PLEX_CLAIM|" "$SCRIPT_DIR/.env" && rm "$SCRIPT_DIR/.env.bak"
+        else
+            echo "PLEX_CLAIM=$PLEX_CLAIM" >> "$SCRIPT_DIR/.env"
+        fi
+        export PLEX_CLAIM
+        log "PLEX_CLAIM saved to .env — recreating Plex to consume the claim..."
+        docker compose up -d --force-recreate plex >/dev/null 2>&1 || true
+    fi
+fi
+
 echo ""
 echo "============================================"
 echo "  Media Stack Auto-Setup"
@@ -78,7 +102,7 @@ wait_for_service "Gluetun"     "http://localhost:8080" 45
 wait_for_service "Radarr"      "http://localhost:7878" 30
 wait_for_service "Sonarr"      "http://localhost:8989" 30
 wait_for_service "Prowlarr"    "http://localhost:9696" 30
-wait_for_service "Jellyfin"    "http://localhost:8096" 30
+wait_for_service "Plex"        "http://localhost:32400/identity" 60
 
 # ─────────────────────────────────────────────
 # 1. qBittorrent
@@ -712,123 +736,64 @@ else
 fi
 
 # ─────────────────────────────────────────────
-# 8. Jellyfin — Complete setup wizard + add library
+# 8. Plex — Extract server token from Preferences.xml
 # ─────────────────────────────────────────────
 echo ""
-info "Configuring Jellyfin..."
+info "Configuring Plex..."
 
-JELLYFIN_SETUP=$(curl -s http://localhost:8096/System/Info/Public | python3 -c "
-import sys,json; print(json.load(sys.stdin).get('StartupWizardCompleted', False))
-" 2>/dev/null)
+PLEX_PREFS="$SCRIPT_DIR/config/plex/Library/Application Support/Plex Media Server/Preferences.xml"
+PLEX_TOKEN="${PLEX_TOKEN:-}"
 
-if [ "$JELLYFIN_SETUP" = "False" ]; then
-    # Wait until wizard API is actually responsive (not just the public endpoint)
-    info "Waiting for Jellyfin wizard API..."
-    for _try in $(seq 1 20); do
-        WIZARD_RESP=$(curl -sf http://localhost:8096/Startup/User 2>/dev/null || true)
-        [ -n "$WIZARD_RESP" ] && break
+if [ -z "$PLEX_TOKEN" ]; then
+    info "Waiting for Plex to consume claim and write Preferences.xml..."
+    for _try in $(seq 1 30); do
+        if [ -f "$PLEX_PREFS" ]; then
+            PLEX_TOKEN=$(grep -oE 'PlexOnlineToken="[^"]+"' "$PLEX_PREFS" | cut -d'"' -f2 || true)
+            [ -n "$PLEX_TOKEN" ] && break
+        fi
         sleep 2
     done
 
-    # Step 1: Set language/locale
-    curl -s -X POST http://localhost:8096/Startup/Configuration \
-        -H "Content-Type: application/json" \
-        -d '{"UICulture":"en-US","MetadataCountryCode":"US","PreferredMetadataLanguage":"en"}' >/dev/null
-
-    # Step 2: Create admin user (verify success with HTTP status)
-    USER_HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8096/Startup/User \
-        -H "Content-Type: application/json" \
-        -d "{\"Name\":\"$MEDIA_USER\",\"Password\":\"$MEDIA_PASS\"}")
-    if [ "$USER_HTTP" = "204" ]; then
-        log "Jellyfin → admin user created"
+    if [ -n "$PLEX_TOKEN" ]; then
+        # Persist to .env
+        if grep -q '^PLEX_TOKEN=' "$SCRIPT_DIR/.env"; then
+            sed -i.bak "s|^PLEX_TOKEN=.*|PLEX_TOKEN=$PLEX_TOKEN|" "$SCRIPT_DIR/.env" && rm "$SCRIPT_DIR/.env.bak"
+        else
+            echo "PLEX_TOKEN=$PLEX_TOKEN" >> "$SCRIPT_DIR/.env"
+        fi
+        export PLEX_TOKEN
+        log "Plex → server token extracted and saved to .env"
     else
-        warn "Jellyfin → user creation returned HTTP $USER_HTTP (may need manual setup)"
-    fi
-
-    # Step 3: Set remote access
-    curl -s -X POST http://localhost:8096/Startup/RemoteAccess \
-        -H "Content-Type: application/json" \
-        -d '{"EnableRemoteAccess":true,"EnableAutomaticPortMapping":false}' >/dev/null
-
-    # Step 4: Complete wizard
-    curl -s -X POST http://localhost:8096/Startup/Complete >/dev/null
-
-    log "Jellyfin → setup wizard completed"
-
-    # Wait for Jellyfin to fully initialize after wizard completion
-    info "Waiting for Jellyfin to initialize after wizard..."
-    JF_TOKEN=""
-    for _try in $(seq 1 15); do
-        sleep 4
-        JF_AUTH=$(curl -s -X POST http://localhost:8096/Users/AuthenticateByName \
-            -H "Content-Type: application/json" \
-            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\"" \
-            -d "{\"Username\":\"$MEDIA_USER\",\"Pw\":\"$MEDIA_PASS\"}" || true)
-        JF_TOKEN=$(echo "$JF_AUTH" | python3 -c "import sys,json; print(json.load(sys.stdin).get('AccessToken',''))" 2>/dev/null || true)
-        [ -n "$JF_TOKEN" ] && break
-    done
-
-    if [ -n "$JF_TOKEN" ]; then
-        # Add Movies library
-        # One library with both completed movies and in-progress downloads
-        curl -s -X POST "http://localhost:8096/Library/VirtualFolders?name=Movies&collectionType=movies&refreshLibrary=true" \
-            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\", Token=\"$JF_TOKEN\"" \
-            -H "Content-Type: application/json" \
-            -d '{
-                "LibraryOptions": {
-                    "EnableRealtimeMonitor": true,
-                    "EnableAutomaticSeriesGrouping": false,
-                    "SaveLocalMetadata": false,
-                    "PreferredMetadataLanguage": "en",
-                    "MetadataCountryCode": "US",
-                    "PathInfos": [{"Path": "/media/movies"}, {"Path": "/media/downloads"}]
-                }
-            }' >/dev/null
-        log "Jellyfin → Movies library added (/media/movies)"
-
-        # Add TV Shows library
-        curl -s -X POST "http://localhost:8096/Library/VirtualFolders?name=TV+Shows&collectionType=tvshows&refreshLibrary=false" \
-            -H "X-Emby-Authorization: MediaBrowser Client=\"Setup Script\", Device=\"CLI\", DeviceId=\"setup-script\", Version=\"1.0\", Token=\"$JF_TOKEN\"" \
-            -H "Content-Type: application/json" \
-            -d '{
-                "LibraryOptions": {
-                    "EnableRealtimeMonitor": true,
-                    "PathInfos": [{"Path": "/media/tv"}, {"Path": "/media/downloads"}]
-                }
-            }' >/dev/null
-        log "Jellyfin → TV Shows library added (/media/tv)"
-    else
-        warn "Jellyfin → could not authenticate to add library (add manually at :8096)"
+        warn "Plex → could not extract server token after 60s"
+        warn "  Get it from Settings → Account in the Plex web UI (http://localhost:32400/web)"
+        warn "  and add PLEX_TOKEN=... to .env, then re-run setup.sh"
     fi
 else
-    log "Jellyfin → already set up (skipped)"
+    log "Plex → token already in .env (skipped extraction)"
 fi
 
-# ─────────────────────────────────────────────
-# 8b. Connect Radarr + Sonarr to Jellyfin (auto library scan on import/delete)
-# ─────────────────────────────────────────────
-JF_AUTH_CHECK=$(curl -s -X POST http://localhost:8096/Users/AuthenticateByName \
-    -H "Content-Type: application/json" \
-    -H "X-Emby-Authorization: MediaBrowser Client=\"Setup\", Device=\"CLI\", DeviceId=\"setup1\", Version=\"1.0\"" \
-    -d "{\"Username\":\"$MEDIA_USER\",\"Pw\":\"$MEDIA_PASS\"}" || true)
-JF_API_KEY=$(echo "$JF_AUTH_CHECK" | python3 -c "import sys,json; print(json.load(sys.stdin).get('AccessToken',''))" 2>/dev/null || true)
+# Plex auto-detects libraries from mounted /movies, /tv, /downloads on first launch.
+# No library setup needed here.
 
-if [ -n "$JF_API_KEY" ]; then
-    add_jellyfin_connection() {
+# ─────────────────────────────────────────────
+# 8b. Connect Radarr + Sonarr to Plex (auto library scan on import/delete)
+# ─────────────────────────────────────────────
+if [ -n "$PLEX_TOKEN" ]; then
+    add_plex_connection() {
         local svc_name="$1" svc_port="$2" svc_key="$3"
-        EXISTING_JF=$(curl -s "http://localhost:$svc_port/api/v3/notification" \
+        EXISTING_PLEX=$(curl -s "http://localhost:$svc_port/api/v3/notification" \
             -H "X-Api-Key: $svc_key" | python3 -c "
 import sys,json
-print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'MediaBrowser']))
+print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'PlexServer']))
 " 2>/dev/null)
-        if [ "$EXISTING_JF" = "0" ]; then
+        if [ "$EXISTING_PLEX" = "0" ]; then
             curl -s -X POST "http://localhost:$svc_port/api/v3/notification" \
                 -H "X-Api-Key: $svc_key" \
                 -H "Content-Type: application/json" \
                 -d "{
-                    \"name\": \"Jellyfin\",
-                    \"implementation\": \"MediaBrowser\",
-                    \"configContract\": \"MediaBrowserSettings\",
+                    \"name\": \"Plex\",
+                    \"implementation\": \"PlexServer\",
+                    \"configContract\": \"PlexServerSettings\",
                     \"onDownload\": true,
                     \"onUpgrade\": true,
                     \"onMovieDelete\": true,
@@ -836,21 +801,22 @@ print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'MediaBrows
                     \"onSeriesDelete\": true,
                     \"onEpisodeFileDelete\": true,
                     \"fields\": [
-                        {\"name\": \"host\", \"value\": \"jellyfin\"},
-                        {\"name\": \"port\", \"value\": 8096},
+                        {\"name\": \"host\", \"value\": \"plex\"},
+                        {\"name\": \"port\", \"value\": 32400},
                         {\"name\": \"useSsl\", \"value\": false},
-                        {\"name\": \"apiKey\", \"value\": \"$JF_API_KEY\"},
-                        {\"name\": \"notify\", \"value\": false},
+                        {\"name\": \"authToken\", \"value\": \"$PLEX_TOKEN\"},
                         {\"name\": \"updateLibrary\", \"value\": true}
                     ]
                 }" >/dev/null
-            log "$svc_name → Jellyfin library sync enabled"
+            log "$svc_name → Plex library sync enabled"
         else
-            log "$svc_name → Jellyfin already connected (skipped)"
+            log "$svc_name → Plex already connected (skipped)"
         fi
     }
-    add_jellyfin_connection "Radarr" "7878" "$RADARR_KEY"
-    add_jellyfin_connection "Sonarr" "8989" "$SONARR_KEY"
+    add_plex_connection "Radarr" "7878" "$RADARR_KEY"
+    add_plex_connection "Sonarr" "8989" "$SONARR_KEY"
+else
+    warn "Skipping Radarr/Sonarr → Plex wiring (no PLEX_TOKEN)"
 fi
 
 # ─────────────────────────────────────────────
@@ -889,10 +855,10 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
     LOCAL_IP_DESC=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "NAS-IP")
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
         -H "Content-Type: application/json" \
-        -d "{\"description\": \"Media download bot.\n\nSend /start $MEDIA_PASS to register.\n/movie — add a movie\n/series — add a TV show\n\nServices:\n- Jellyfin: http://${LOCAL_IP_DESC}:8096\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
+        -d "{\"description\": \"Media download bot.\n\nSend /start $MEDIA_PASS to register.\n/movie — add a movie\n/series — add a TV show\n\nServices:\n- Plex: http://${LOCAL_IP_DESC}:32400/web\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
         -H "Content-Type: application/json" \
-        -d "{\"short_description\": \"Movies & TV. Jellyfin ${LOCAL_IP_DESC}:8096 | Radarr :7878 | Sonarr :8989 | qBit :8080\"}" >/dev/null 2>&1
+        -d "{\"short_description\": \"Movies & TV. Plex ${LOCAL_IP_DESC}:32400 | Radarr :7878 | Sonarr :8989 | qBit :8080\"}" >/dev/null 2>&1
     log "Telegram bot commands registered"
 
     # Send startup message
@@ -907,7 +873,7 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         MSG="${MSG}/help — show commands\n\n"
         MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
         MSG="${MSG}<b>Services:</b>\n"
-        MSG="${MSG}• Jellyfin: http://${LOCAL_IP}:8096\n"
+        MSG="${MSG}• Plex: http://${LOCAL_IP}:32400/web\n"
         MSG="${MSG}• Radarr: http://${LOCAL_IP}:7878\n"
         MSG="${MSG}• Sonarr: http://${LOCAL_IP}:8989\n"
         MSG="${MSG}• qBittorrent: http://${LOCAL_IP}:8080\n"
@@ -955,7 +921,7 @@ echo "  Services:"
 echo "    Radarr:       http://localhost:7878"
 echo "    qBittorrent:  http://localhost:8080"
 echo "    Prowlarr:     http://localhost:9696"
-echo "    Jellyfin:     http://localhost:8096"
+echo "    Plex:         http://localhost:32400/web"
 echo "    Searcharr:    Telegram bot (/movie to search)"
 echo "    Monitor:      Auto-notifications (0%/5%/10min/100%)"
 echo ""
