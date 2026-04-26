@@ -772,22 +772,46 @@ else
     log "Plex → token already in .env (skipped extraction)"
 fi
 
-# Plex auto-detects libraries from mounted /movies, /tv, /downloads on first launch.
-# No library setup needed here.
+# ─────────────────────────────────────────────
+# 8a. Create Plex libraries (Movies + TV Shows)
+# Required before Radarr/Sonarr "Connect → Plex" can be wired — the
+# connector validates that a matching library type exists on the server.
+# ─────────────────────────────────────────────
+if [ -n "$PLEX_TOKEN" ]; then
+    add_plex_library() {
+        local lib_name="$1" lib_type="$2" lib_agent="$3" lib_scanner="$4" lib_locations="$5"
+        local lib_name_url="${lib_name// /+}"
+        EXISTING_LIB=$(curl -s "http://localhost:32400/library/sections?X-Plex-Token=$PLEX_TOKEN" \
+            | grep -c "type=\"$lib_type\"" || true)
+        if [ "$EXISTING_LIB" = "0" ]; then
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+                "http://localhost:32400/library/sections?name=$lib_name_url&type=$lib_type&agent=$lib_agent&scanner=$lib_scanner&language=en-US&$lib_locations&X-Plex-Token=$PLEX_TOKEN")
+            if [ "$HTTP_CODE" = "201" ]; then
+                log "Plex → $lib_name library created"
+            else
+                warn "Plex → $lib_name library creation returned HTTP $HTTP_CODE"
+            fi
+        else
+            log "Plex → $lib_name library already exists (skipped)"
+        fi
+    }
+    add_plex_library "Movies"   "movie" "tv.plex.agents.movie"  "Plex+Movie"     "location=%2Fmovies&location=%2Fdownloads"
+    add_plex_library "TV Shows" "show"  "tv.plex.agents.series" "Plex+TV+Series" "location=%2Ftv&location=%2Fdownloads"
+fi
 
 # ─────────────────────────────────────────────
 # 8b. Connect Radarr + Sonarr to Plex (auto library scan on import/delete)
 # ─────────────────────────────────────────────
 if [ -n "$PLEX_TOKEN" ]; then
     add_plex_connection() {
-        local svc_name="$1" svc_port="$2" svc_key="$3"
+        local svc_name="$1" svc_port="$2" svc_key="$3" svc_events="$4"
         EXISTING_PLEX=$(curl -s "http://localhost:$svc_port/api/v3/notification" \
             -H "X-Api-Key: $svc_key" | python3 -c "
 import sys,json
 print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'PlexServer']))
 " 2>/dev/null)
         if [ "$EXISTING_PLEX" = "0" ]; then
-            curl -s -X POST "http://localhost:$svc_port/api/v3/notification" \
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://localhost:$svc_port/api/v3/notification" \
                 -H "X-Api-Key: $svc_key" \
                 -H "Content-Type: application/json" \
                 -d "{
@@ -796,10 +820,7 @@ print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'PlexServer
                     \"configContract\": \"PlexServerSettings\",
                     \"onDownload\": true,
                     \"onUpgrade\": true,
-                    \"onMovieDelete\": true,
-                    \"onMovieFileDelete\": true,
-                    \"onSeriesDelete\": true,
-                    \"onEpisodeFileDelete\": true,
+                    $svc_events
                     \"fields\": [
                         {\"name\": \"host\", \"value\": \"plex\"},
                         {\"name\": \"port\", \"value\": 32400},
@@ -807,14 +828,18 @@ print(len([n for n in json.load(sys.stdin) if n['implementation'] == 'PlexServer
                         {\"name\": \"authToken\", \"value\": \"$PLEX_TOKEN\"},
                         {\"name\": \"updateLibrary\", \"value\": true}
                     ]
-                }" >/dev/null
-            log "$svc_name → Plex library sync enabled"
+                }")
+            if [ "$HTTP_CODE" = "201" ]; then
+                log "$svc_name → Plex library sync enabled"
+            else
+                warn "$svc_name → Plex connection failed (HTTP $HTTP_CODE) — check that Plex libraries exist"
+            fi
         else
             log "$svc_name → Plex already connected (skipped)"
         fi
     }
-    add_plex_connection "Radarr" "7878" "$RADARR_KEY"
-    add_plex_connection "Sonarr" "8989" "$SONARR_KEY"
+    add_plex_connection "Radarr" "7878" "$RADARR_KEY" '"onMovieDelete": true, "onMovieFileDelete": true,'
+    add_plex_connection "Sonarr" "8989" "$SONARR_KEY" '"onSeriesDelete": true, "onEpisodeFileDelete": true,'
 else
     warn "Skipping Radarr/Sonarr → Plex wiring (no PLEX_TOKEN)"
 fi
