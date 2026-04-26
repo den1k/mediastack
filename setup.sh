@@ -784,12 +784,19 @@ if [ -n "$PLEX_TOKEN" ]; then
         EXISTING_LIB=$(curl -s "http://localhost:32400/library/sections?X-Plex-Token=$PLEX_TOKEN" \
             | grep -c "type=\"$lib_type\"" || true)
         if [ "$EXISTING_LIB" = "0" ]; then
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-                "http://localhost:32400/library/sections?name=$lib_name_url&type=$lib_type&agent=$lib_agent&scanner=$lib_scanner&language=en-US&$lib_locations&X-Plex-Token=$PLEX_TOKEN")
+            # Retry up to 5 times: Plex sometimes returns 403 right after a fresh
+            # claim while the server is still finalizing authorization.
+            local HTTP_CODE=""
+            for _try in 1 2 3 4 5; do
+                HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+                    "http://localhost:32400/library/sections?name=$lib_name_url&type=$lib_type&agent=$lib_agent&scanner=$lib_scanner&language=en-US&$lib_locations&X-Plex-Token=$PLEX_TOKEN")
+                [ "$HTTP_CODE" = "201" ] && break
+                sleep 5
+            done
             if [ "$HTTP_CODE" = "201" ]; then
                 log "Plex → $lib_name library created"
             else
-                warn "Plex → $lib_name library creation returned HTTP $HTTP_CODE"
+                warn "Plex → $lib_name library creation returned HTTP $HTTP_CODE after retries"
             fi
         else
             log "Plex → $lib_name library already exists (skipped)"
