@@ -1,6 +1,6 @@
 # Synology Media Stack
 
-Text a movie title on Telegram → auto-download via VPN → stream on Jellyfin.
+Text a movie title on Telegram → auto-download via VPN → stream on Plex.
 
 ## How It Works
 
@@ -20,7 +20,7 @@ You (Telegram)
   │     ✅ "Download complete"
   │     🔴 "Service is down" (health alerts)
   │
-  └─→ Watch on Jellyfin (even while downloading — sequential download)
+  └─→ Watch on Plex (even while downloading — sequential download)
 ```
 
 ## Services
@@ -32,7 +32,7 @@ You (Telegram)
 | **Radarr** | Movie manager. Monitors wanted movies, searches indexers every 6 hours, sends downloads to qBittorrent. HD-1080p quality profile with 5.1/Atmos audio preference. No renaming (avoids interrupting streams). | 7878 |
 | **Sonarr** | TV show manager. Same as Radarr but for series. Downloads episodes sequentially. | 8989 |
 | **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr and Sonarr. | 9696 |
-| **Jellyfin** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred, optional Intel Quick Sync transcoding. | 8096 |
+| **Plex** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred. Hardware transcoding requires **Plex Pass** (Jellyfin offered this free — see Hardware Transcoding section). | 32400 |
 | **Searcharr** | Telegram bot. `/movie <title>` for movies, `/series <title>` for TV shows. Rich results with poster images. | — |
 | **Monitor** | Download progress tracker. Sends Telegram notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. | — |
 | **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
@@ -56,6 +56,8 @@ docker compose up -d --build
 ```
 
 The setup script configures everything automatically and is idempotent (safe to re-run).
+
+**First-run note for Plex:** `setup.sh` will prompt you for a `PLEX_CLAIM` token. Get one from https://plex.tv/claim **right before running the script** — the token expires 4 minutes after you generate it. After Plex consumes the claim, `setup.sh` automatically extracts the persistent server token from `Preferences.xml` and writes it to `.env` as `PLEX_TOKEN` (used by the monitor for library scans and by Radarr/Sonarr for Connect notifications). Plex auto-detects your Movies, TV, and Downloads libraries from the mounted volumes — no manual library setup needed.
 
 ## Synology DS220+ Deployment
 
@@ -108,7 +110,7 @@ Adjust `volume1`/`volume2` to match your NAS:
 ```bash
 ssh root@<nas-ip> '
 VOLUME=/volume2
-mkdir -p $VOLUME/docker/mediastack/config/{gluetun,qbittorrent,radarr,prowlarr,jellyfin/cache,searcharr/data,searcharr/logs}
+mkdir -p $VOLUME/docker/mediastack/config/{gluetun,qbittorrent,radarr,prowlarr,plex,searcharr/data,searcharr/logs}
 mkdir -p $VOLUME/docker/mediastack/monitor
 mkdir -p $VOLUME/media/movies
 '
@@ -166,7 +168,7 @@ Services should be accessible at:
 
 | Service | URL |
 |---------|-----|
-| Jellyfin | `http://<nas-ip>:8096` |
+| Plex | `http://<nas-ip>:32400/web` |
 | Radarr | `http://<nas-ip>:7878` |
 | Sonarr | `http://<nas-ip>:8989` |
 | qBittorrent | `http://<nas-ip>:8080` |
@@ -213,19 +215,21 @@ ssh $NAS "cd $DEST && PATH=/usr/local/bin:\$PATH bash setup.sh"
 echo "Done!"
 ```
 
-Note: Watchtower handles Docker image updates (Radarr, Jellyfin, etc.) automatically every Sunday at 4 AM. The deploy script is only needed when you change project files (docker-compose.yml, setup.sh, monitor.py, settings.py).
+Note: Watchtower handles Docker image updates (Radarr, Plex, etc.) automatically every Sunday at 4 AM. The deploy script is only needed when you change project files (docker-compose.yml, setup.sh, monitor.py, settings.py).
 
-### Hardware Transcoding (Optional)
+### Hardware Transcoding (Optional, requires Plex Pass)
 
-The DS220+ has Intel Celeron J4025 with Quick Sync. To enable:
+Plex gates hardware transcoding behind a paid Plex Pass subscription. Without Plex Pass, transcoding falls back to CPU (still works on the DS220+'s Celeron J4025 for one or two 1080p streams). With Plex Pass:
 
-1. Uncomment in `docker-compose.yml`:
+1. Uncomment in `docker-compose.yml` (under the `plex` service):
    ```yaml
    devices:
      - /dev/dri:/dev/dri
    ```
-2. In Jellyfin → Dashboard → Playback → Transcoding: select VAAPI or QSV
-3. Restart Jellyfin
+2. In Plex → Settings → Transcoder: enable "Use hardware acceleration when available"
+3. Restart Plex (`docker compose restart plex`)
+
+If you don't have Plex Pass and need free hardware transcoding, swap back to Jellyfin by reversing the comment-out in `docker-compose.yml` (the disabled Jellyfin block has the same `/dev/dri` device line).
 
 ### Reboot Resilience
 
@@ -307,7 +311,7 @@ Movies are downloaded as **HD-1080p** with good audio preference:
 |---------|-----|
 | VPN not connecting | `docker compose logs gluetun` — check WireGuard key, server country |
 | Radarr can't reach qBittorrent | Download client host must be `gluetun`, not `localhost` or `qbittorrent` |
-| Jellyfin not showing movie | Trigger library scan: Dashboard → Libraries → Scan All. File may still be downloading. |
+| Plex not showing movie | Trigger library scan: Settings → Manage → Libraries → Scan Library Files. File may still be downloading. |
 | Permissions errors | PUID/PGID must match across all containers. On Synology, typically `1026:100`. |
 | Telegram bot not responding | Check `docker compose logs searcharr` — usually stale API key, fix with `--force-recreate` |
 
