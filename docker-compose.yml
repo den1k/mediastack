@@ -1,6 +1,6 @@
 # =============================================================================
 # Synology DS220+ Media Stack
-# Radarr + qBittorrent (VPN) + Prowlarr + Jellyfin + Searcharr (Telegram)
+# Radarr + qBittorrent (VPN) + Prowlarr + Plex + Searcharr (Telegram)
 #
 # Usage:
 #   Local testing:  docker compose up -d        (uses ./config/* paths)
@@ -189,35 +189,34 @@ services:
     restart: unless-stopped
 
   # ===========================================================================
-  # JELLYFIN — Media Server
-  # WebUI: http://<host>:8096
+  # PLEX — Media Server
+  # WebUI: http://<host>:32400/web
+  # First-run requires a PLEX_CLAIM token from https://plex.tv/claim (4-min expiry).
+  # setup.sh prompts for this and auto-extracts the server token afterward.
   # ===========================================================================
-  jellyfin:
-    image: jellyfin/jellyfin:latest
-    container_name: jellyfin
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
+      - VERSION=docker
+      - PLEX_CLAIM=${PLEX_CLAIM}
     ports:
-      - "8096:8096"
-      # Optional: DLNA discovery (requires host network or these ports)
-      # - "7359:7359/udp"
-      # - "1900:1900/udp"
+      - "32400:32400"
     volumes:
       # ── LOCAL TESTING ──
-      - ./config/jellyfin:/config
-      - ./config/jellyfin/cache:/cache
-      - ./media/movies:/media/movies
-      - ./media/downloads:/media/downloads
-      - ./media/tv:/media/tv
+      - ./config/plex:/config
+      - ./media/movies:/movies
+      - ./media/downloads:/downloads
+      - ./media/tv:/tv
       # ── SYNOLOGY: uncomment below, comment above ──
-      # - /volume1/docker/mediastack/config/jellyfin:/config
-      # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
-      # - /volume1/media/movies:/media/movies
-      # - /volume1/media/downloads:/media/downloads
-      # - /volume1/media/tv:/media/tv
-    # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
+      # - /volume1/docker/mediastack/config/plex:/config
+      # - /volume1/media/movies:/movies
+      # - /volume1/media/downloads:/downloads
+      # - /volume1/media/tv:/tv
+    # Uncomment for Intel Quick Sync hardware transcoding (requires Plex Pass):
     # devices:
     #   - /dev/dri:/dev/dri
     networks:
@@ -225,6 +224,46 @@ services:
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
+
+  # ── DISABLED: replaced by Plex (uncomment to revert) ──
+  # # ===========================================================================
+  # # JELLYFIN — Media Server
+  # # WebUI: http://<host>:8096
+  # # ===========================================================================
+  # jellyfin:
+  #   image: jellyfin/jellyfin:latest
+  #   container_name: jellyfin
+  #   environment:
+  #     - PUID=${PUID}
+  #     - PGID=${PGID}
+  #     - TZ=${TZ}
+  #   ports:
+  #     - "8096:8096"
+  #     # Optional: DLNA discovery (requires host network or these ports)
+  #     # - "7359:7359/udp"
+  #     # - "1900:1900/udp"
+  #   volumes:
+  #     # ── LOCAL TESTING ──
+  #     - ./config/jellyfin:/config
+  #     - ./config/jellyfin/cache:/cache
+  #     - ./media/movies:/media/movies
+  #     - ./media/downloads:/media/downloads
+  #     - ./media/tv:/media/tv
+  #     # ── SYNOLOGY: uncomment below, comment above ──
+  #     # - /volume1/docker/mediastack/config/jellyfin:/config
+  #     # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
+  #     # - /volume1/media/movies:/media/movies
+  #     # - /volume1/media/downloads:/media/downloads
+  #     # - /volume1/media/tv:/media/tv
+  #   # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
+  #   # devices:
+  #   #   - /dev/dri:/dev/dri
+  #   networks:
+  #     - mediastack
+  #   labels:
+  #     - "com.centurylinklabs.watchtower.scope=mediastack"
+  #   restart: unless-stopped
+  # ── /DISABLED ──
 
   # ===========================================================================
   # SEARCHARR — Telegram Bot for adding movies via chat
@@ -271,7 +310,9 @@ services:
       - QB_PASS=${MEDIA_PASS:-mediastack2026}
       - RADARR_URL=http://radarr:7878
       - RADARR_API_KEY=${RADARR_API_KEY}
-      - JELLYFIN_URL=http://jellyfin:8096
+      # - JELLYFIN_URL=http://jellyfin:8096  # disabled: replaced by Plex
+      - PLEX_URL=http://plex:32400
+      - PLEX_TOKEN=${PLEX_TOKEN}
       - MEDIA_USER=${MEDIA_USER:-admin}
       - MEDIA_PASS=${MEDIA_PASS:-mediastack2026}
       - PROWLARR_URL=http://prowlarr:9696
