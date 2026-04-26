@@ -16,9 +16,8 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
 LOCAL_IP = os.environ.get("LOCAL_IP", "localhost")
-JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "http://jellyfin:8096")
-JELLYFIN_USER = os.environ.get("MEDIA_USER", "admin")
-JELLYFIN_PASS = os.environ.get("MEDIA_PASS", "mediastack2026")
+PLEX_URL = os.environ.get("PLEX_URL", "http://plex:32400")
+PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
 
 # Track per torrent: milestones sent + first-seen timestamp
 torrents_state = {}  # hash -> {"milestones": set(), "first_seen": float}
@@ -37,30 +36,17 @@ def send_telegram(text):
         log.error(f"Telegram send failed: {e}")
 
 
-_jf_token = None
-
-def jellyfin_scan():
-    """Trigger a Jellyfin library scan."""
-    global _jf_token
+def plex_scan():
+    """Trigger a Plex library scan (refreshes all sections)."""
+    if not PLEX_TOKEN:
+        log.warning("PLEX_TOKEN not set — skipping library scan")
+        return
     try:
-        # Auth if needed
-        if not _jf_token:
-            data = json.dumps({"Username": JELLYFIN_USER, "Pw": JELLYFIN_PASS}).encode()
-            req = urllib.request.Request(
-                f"{JELLYFIN_URL}/Users/AuthenticateByName", data=data,
-                headers={"Content-Type": "application/json",
-                         "X-Emby-Authorization": 'MediaBrowser Client="Monitor", Device="CLI", DeviceId="monitor1", Version="1.0"'})
-            resp = urllib.request.urlopen(req, timeout=10)
-            _jf_token = json.loads(resp.read())["AccessToken"]
-
-        req = urllib.request.Request(
-            f"{JELLYFIN_URL}/Library/Refresh", method="POST",
-            headers={"X-Emby-Authorization": f'MediaBrowser Client="Monitor", Device="CLI", DeviceId="monitor1", Version="1.0", Token="{_jf_token}"'})
-        urllib.request.urlopen(req, timeout=10)
-        log.info("Jellyfin library scan triggered")
+        url = f"{PLEX_URL}/library/sections/all/refresh?X-Plex-Token={PLEX_TOKEN}"
+        urllib.request.urlopen(url, timeout=10)
+        log.info("Plex library scan triggered")
     except Exception as e:
-        _jf_token = None  # re-auth next time
-        log.error(f"Jellyfin scan failed: {e}")
+        log.error(f"Plex scan failed: {e}")
 
 
 def format_size(b):
@@ -156,15 +142,15 @@ def check_milestones():
                 f"📥 <b>Download started</b>\n\n"
                 f"🎬 {name}\n"
                 f"💾 {size}\n\n"
-                f"You can start watching on Jellyfin once enough has downloaded.\n\n"
+                f"You can start watching on Plex once enough has downloaded.\n\n"
                 f"<b>Services:</b>\n"
-                f"• Jellyfin: http://{LOCAL_IP}:8096\n"
+                f"• Plex: http://{LOCAL_IP}:32400/web\n"
                 f"• Radarr: http://{LOCAL_IP}:7878\n"
                 f"• Sonarr: http://{LOCAL_IP}:8989\n"
                 f"• qBittorrent: http://{LOCAL_IP}:8080\n"
                 f"• Prowlarr: http://{LOCAL_IP}:9696")
             log.info(f"Notified: started — {name}")
-            jellyfin_scan()
+            plex_scan()
 
         # ── 5% — ready to stream
         if "5pct" not in ms and pct >= 5 and state in ("downloading", "forcedDL"):
@@ -174,9 +160,9 @@ def check_milestones():
                 f"🎬 {name}\n"
                 f"{progress_bar(pct)} {pct:.0f}%\n"
                 f"⬇️ {speed} · ⏱ {eta}\n\n"
-                f"The movie should now be playable on Jellyfin.")
+                f"The movie should now be playable on Plex.")
             log.info(f"Notified: 5% — {name}")
-            jellyfin_scan()
+            plex_scan()
 
         # ── 10 min still downloading
         if "10min" not in ms and (now - first_seen) >= 600 and pct < 100 and state in ACTIVE_STATES:
@@ -195,9 +181,9 @@ def check_milestones():
                 f"✅ <b>Download complete</b>\n\n"
                 f"🎬 {name}\n"
                 f"💾 {size}\n\n"
-                f"Available on Jellyfin now.")
+                f"Available on Plex now.")
             log.info(f"Notified: complete — {name}")
-            jellyfin_scan()
+            plex_scan()
 
     # Clean up finished torrents
     active_hashes = {t["hash"] for t in torrents}
@@ -210,7 +196,6 @@ def check_milestones():
 
 RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878")
 RADARR_KEY = os.environ.get("RADARR_API_KEY", "")
-JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "http://jellyfin:8096")
 PROWLARR_URL = os.environ.get("PROWLARR_URL", "http://prowlarr:9696")
 HEALTH_INTERVAL = 120  # check every 2 minutes
 
@@ -236,7 +221,7 @@ def check_health():
     checks = {
         "Gluetun/qBittorrent": f"{QB_URL}/api/v2/app/version",
         "Radarr": f"{RADARR_URL}/ping",
-        "Jellyfin": f"{JELLYFIN_URL}/System/Info/Public",
+        "Plex": f"{PLEX_URL}/identity",
         "Prowlarr": f"{PROWLARR_URL}/ping",
     }
 
