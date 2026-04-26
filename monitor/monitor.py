@@ -39,10 +39,10 @@ def send_telegram(text):
 def plex_scan():
     """Trigger a Plex library scan (refreshes all sections)."""
     if not PLEX_TOKEN:
-        log.warning("PLEX_TOKEN not set — skipping library scan")
         return
     try:
-        url = f"{PLEX_URL}/library/sections/all/refresh?X-Plex-Token={PLEX_TOKEN}"
+        params = urllib.parse.urlencode({"X-Plex-Token": PLEX_TOKEN})
+        url = f"{PLEX_URL}/library/sections/all/refresh?{params}"
         urllib.request.urlopen(url, timeout=10)
         log.info("Plex library scan triggered")
     except Exception as e:
