@@ -245,7 +245,7 @@ if [ "$EXISTING_DC" = "0" ]; then
                 {\"name\": \"olderMoviePriority\", \"value\": 0},
                 {\"name\": \"initialState\", \"value\": 0},
                 {\"name\": \"sequentialOrder\", \"value\": true},
-                {\"name\": \"firstAndLastFirst\", \"value\": true}
+                {\"name\": \"firstAndLast\", \"value\": true}
             ]
         }" >/dev/null
     log "Radarr → qBittorrent download client added"
