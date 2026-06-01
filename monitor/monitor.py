@@ -252,6 +252,28 @@ def check_health():
                 log.warning(f"Health: {name} is DOWN")
 
 
+# ── Startup Seeding ─────────────────────────────────────────────────────────
+
+def seed_existing_torrents():
+    """Pre-populate state from qBittorrent so existing torrents don't re-notify."""
+    torrents = qb_torrents()
+    now = time.time()
+    for t in torrents:
+        h = t["hash"]
+        pct = t["progress"] * 100
+        state = t["state"]
+        ms = set()
+        if state in ACTIVE_STATES or pct > 0:
+            ms.add("start")
+        if pct >= 5:
+            ms.add("5pct")
+        if pct >= 100:
+            ms.add("done")
+        ms.add("10min")
+        torrents_state[h] = {"milestones": ms, "first_seen": now}
+    log.info(f"Seeded state for {len(torrents)} existing torrents (notifications suppressed)")
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
@@ -265,6 +287,8 @@ def main():
         time.sleep(5)
     else:
         log.error("Could not connect to qBittorrent")
+
+    seed_existing_torrents()
 
     log.info(f"Polling every {POLL_INTERVAL}s, health checks every {HEALTH_INTERVAL}s")
 
