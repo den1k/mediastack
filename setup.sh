@@ -806,6 +806,14 @@ if [ -n "$PLEX_TOKEN" ]; then
 fi
 
 # ─────────────────────────────────────────────
+# 8a2. Disable Plex video transcoding (DS220+ has only 1.7 GB RAM)
+# ─────────────────────────────────────────────
+if [ -n "$PLEX_TOKEN" ]; then
+    curl -s -X PUT "http://localhost:32400/:/prefs?TranscoderCanOnlyRemuxVideo=1&X-Plex-Token=$PLEX_TOKEN" >/dev/null
+    log "Plex → video transcoding disabled (remux only, saves ~500 MB RAM)"
+fi
+
+# ─────────────────────────────────────────────
 # 8b. Connect Radarr + Sonarr to Plex (auto library scan on import/delete)
 # ─────────────────────────────────────────────
 if [ -n "$PLEX_TOKEN" ]; then

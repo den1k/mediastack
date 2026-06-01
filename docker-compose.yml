@@ -197,6 +197,7 @@ services:
   plex:
     image: lscr.io/linuxserver/plex:latest
     container_name: plex
+    mem_limit: 768m
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
