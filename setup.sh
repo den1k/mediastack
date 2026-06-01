@@ -130,7 +130,7 @@ fi
 if [ -n "$QB_COOKIE" ]; then
     # Set permanent password, download path, and disable seeding (ratio=0)
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
-        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true}" >/dev/null
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true,\"dont_count_slow_torrents\":true}" >/dev/null
 
     # Create categories — downloads go directly to media folders
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
@@ -315,7 +315,7 @@ NEEDS_UPDATE=$(echo "$PROFILE_JSON" | python3 -c "
 import sys,json
 p = json.load(sys.stdin)
 # Check if already configured
-if p['upgradeAllowed'] and p['cutoff'] == 7:
+if not p['upgradeAllowed']:
     print('no')
 else:
     print('yes')
@@ -325,8 +325,7 @@ if [ "$NEEDS_UPDATE" = "yes" ]; then
     echo "$PROFILE_JSON" | python3 -c "
 import sys,json
 p = json.load(sys.stdin)
-p['upgradeAllowed'] = True
-p['cutoff'] = 7  # Bluray-1080p
+p['upgradeAllowed'] = False
 # Disable HDTV-1080p (poor audio usually)
 for item in p['items']:
     q = item.get('quality', {})
@@ -341,7 +340,7 @@ print(json.dumps(p))
         -H "X-Api-Key: $RADARR_KEY" \
         -H "Content-Type: application/json" \
         -d @- >/dev/null
-    log "Radarr → HD-1080p profile: upgrade enabled, cutoff=Bluray-1080p, prefer 5.1/Atmos"
+    log "Radarr → HD-1080p profile: upgrades disabled, prefer 5.1/Atmos"
 else
     log "Radarr → HD-1080p profile already configured (skipped)"
 fi
@@ -878,16 +877,17 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         -H "Content-Type: application/json" \
         -d '{
             "commands": [
-                {"command": "start", "description": "Register with the bot"},
                 {"command": "movie", "description": "Search and add a movie"},
-                {"command": "series", "description": "Search and add a TV show"},
+                {"command": "show", "description": "Search and add a TV show"},
+                {"command": "season", "description": "Download more seasons for a show"},
+                {"command": "downloads", "description": "Show active downloads"},
                 {"command": "help", "description": "Show available commands"}
             ]
         }' >/dev/null 2>&1
     LOCAL_IP_DESC=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "NAS-IP")
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
         -H "Content-Type: application/json" \
-        -d "{\"description\": \"Media download bot.\n\nSend /start $MEDIA_PASS to register.\n/movie — add a movie\n/series — add a TV show\n\nServices:\n- Plex: http://${LOCAL_IP_DESC}:32400/web\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
+        -d "{\"description\": \"Media download bot.\n\n/movie — add a movie\n/show — add a TV show\n/season — download more seasons\n/downloads — active downloads\n\nServices:\n- Plex: http://${LOCAL_IP_DESC}:32400/web\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
     curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
         -H "Content-Type: application/json" \
         -d "{\"short_description\": \"Movies & TV. Plex ${LOCAL_IP_DESC}:32400 | Radarr :7878 | Sonarr :8989 | qBit :8080\"}" >/dev/null 2>&1
@@ -901,8 +901,9 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         MSG="🎬 <b>Media Stack is ready!</b>\n\n"
         MSG="${MSG}<b>Commands:</b>\n"
         MSG="${MSG}/movie — search and add a movie\n"
-        MSG="${MSG}/series — search and add a TV show\n"
-        MSG="${MSG}/help — show commands\n\n"
+        MSG="${MSG}/show — search and add a TV show\n"
+        MSG="${MSG}/season — download more seasons\n"
+        MSG="${MSG}/downloads — active downloads\n\n"
         MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
         MSG="${MSG}<b>Services:</b>\n"
         MSG="${MSG}• Plex: http://${LOCAL_IP}:32400/web\n"
@@ -969,6 +970,6 @@ if [ -z "$TELEGRAM_CHAT_ID" ]; then
     echo ""
 fi
 echo "  Try it:"
-echo "    1. Send /start $MEDIA_PASS to your Telegram bot"
-echo "    2. Send /movie Interstellar"
+echo "    1. Send /movie Interstellar"
+echo "    2. Send /show Breaking Bad"
 echo ""
