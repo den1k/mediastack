@@ -217,9 +217,11 @@ services:
       # - /volume1/media/movies:/movies
       # - /volume1/media/downloads:/downloads
       # - /volume1/media/tv:/tv
-    # Uncomment for Intel Quick Sync hardware transcoding (requires Plex Pass):
-    # devices:
-    #   - /dev/dri:/dev/dri
+    # Intel Quick Sync hardware transcoding (requires Plex Pass).
+    # HW transcode uses minimal RAM/CPU, avoiding the OOM crashes that
+    # software transcoding caused on this 1.7 GB NAS.
+    devices:
+      - /dev/dri:/dev/dri
     networks:
       - mediastack
     labels:

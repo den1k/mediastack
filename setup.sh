@@ -806,11 +806,16 @@ if [ -n "$PLEX_TOKEN" ]; then
 fi
 
 # ─────────────────────────────────────────────
-# 8a2. Disable Plex video transcoding (DS220+ has only 1.7 GB RAM)
+# 8a2. Enable Plex hardware (Intel Quick Sync) transcoding
+# Software transcoding OOM-killed the stack on this 1.7 GB NAS; HW transcoding
+# offloads to the iGPU (/dev/dri, mapped in docker-compose.yml) and uses little
+# RAM/CPU. Requires Plex Pass. Note: on first enable Plex downloads the Intel
+# VAAPI driver, so it needs one restart before HW transcoding actually engages.
 # ─────────────────────────────────────────────
 if [ -n "$PLEX_TOKEN" ]; then
-    curl -s -X PUT "http://localhost:32400/:/prefs?TranscoderCanOnlyRemuxVideo=1&X-Plex-Token=$PLEX_TOKEN" >/dev/null
-    log "Plex → video transcoding disabled (remux only, saves ~500 MB RAM)"
+    curl -s -X PUT "http://localhost:32400/:/prefs?HardwareAcceleratedCodecs=1&TranscoderCanOnlyRemuxVideo=0&X-Plex-Token=$PLEX_TOKEN" >/dev/null
+    log "Plex → hardware transcoding enabled (Intel Quick Sync; needs Plex Pass)"
+    docker restart plex >/dev/null 2>&1 && log "Plex → restarted to load VAAPI driver"
 fi
 
 # ─────────────────────────────────────────────
