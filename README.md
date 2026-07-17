@@ -7,8 +7,8 @@ Text a movie title on Telegram → auto-download via VPN → stream on Plex.
 ```
 You (Telegram)
   │
-  ├─→ /movie Interstellar
-  │     └─→ Searcharr searches Radarr → shows results with posters → you pick one
+  ├─→ /movie Interstellar   (or /show, /season)
+  │     └─→ Monitor bot searches Radarr/Sonarr → shows results with posters → you pick one
   │
   ├─→ Radarr finds torrents via Prowlarr indexers
   │     └─→ Sends to qBittorrent (routed through VPN)
@@ -33,8 +33,7 @@ You (Telegram)
 | **Sonarr** | TV show manager. Same as Radarr but for series. Downloads episodes sequentially. | 8989 |
 | **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr and Sonarr. | 9696 |
 | **Plex** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred. Hardware transcoding requires **Plex Pass** (Jellyfin offered this free — see Hardware Transcoding section). | 32400 |
-| **Searcharr** | Telegram bot. `/movie <title>` for movies, `/series <title>` for TV shows. Rich results with poster images. | — |
-| **Monitor** | Download progress tracker. Sends Telegram notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. | — |
+| **Monitor** | Telegram bot + download tracker. `/movie <title>`, `/show <title>`, `/season`, `/downloads` with poster images. Sends notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. *(Replaced Searcharr 2026-07-17 — two bots on one Telegram token 409-conflict and randomly split commands.)* | — |
 | **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
 
 ## Local Setup (Testing on Your Computer)
@@ -110,7 +109,7 @@ Adjust `volume1`/`volume2` to match your NAS:
 ```bash
 ssh root@<nas-ip> '
 VOLUME=/volume2
-mkdir -p $VOLUME/docker/mediastack/config/{gluetun,qbittorrent,radarr,prowlarr,plex,searcharr/data,searcharr/logs}
+mkdir -p $VOLUME/docker/mediastack/config/{gluetun,qbittorrent,radarr,sonarr,prowlarr,plex}
 mkdir -p $VOLUME/docker/mediastack/monitor
 mkdir -p $VOLUME/media/movies
 '
@@ -123,13 +122,13 @@ No git on Synology, so copy files directly:
 NAS=root@<nas-ip>
 DEST=/volume2/docker/mediastack
 
-for f in .env.example docker-compose.yml setup.sh README.md; do
+for f in .env.example docker-compose.yml setup.sh README.md boot-recover-mediastack.sh; do
     cat $f | ssh $NAS "cat > $DEST/$f"
 done
-cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
-cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
-cat config/searcharr/settings.py | ssh $NAS "cat > $DEST/config/searcharr/settings.py"
-ssh $NAS "chmod +x $DEST/setup.sh"
+for f in Dockerfile monitor.py bot.py; do
+    cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
+done
+ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
 ```
 
 #### 5. Create .env and switch volume paths
@@ -203,13 +202,13 @@ NAS=root@<nas-ip>
 DEST=/volume2/docker/mediastack
 
 echo "Deploying to NAS..."
-for f in docker-compose.yml setup.sh README.md .env.example; do
+for f in docker-compose.yml setup.sh README.md .env.example boot-recover-mediastack.sh; do
     cat "$f" | ssh $NAS "cat > $DEST/$f"
 done
-cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
-cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
-cat config/searcharr/settings.py | ssh $NAS "cat > $DEST/config/searcharr/settings.py"
-ssh $NAS "chmod +x $DEST/setup.sh"
+for f in Dockerfile monitor.py bot.py; do
+    cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
+done
+ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
 ssh $NAS "cd $DEST && /usr/local/bin/docker compose up -d --build"
 ssh $NAS "cd $DEST && PATH=/usr/local/bin:\$PATH bash setup.sh"
 echo "Done!"
@@ -274,16 +273,19 @@ Movies are downloaded as **HD-1080p** with good audio preference:
 
 ## Telegram Bot
 
-**Searcharr** handles movie search with rich poster images:
+**Monitor** is the single Telegram bot (Searcharr was retired 2026-07-17 — two bots
+polling `getUpdates` on one token 409-conflict each other and randomly split
+commands/callbacks, which broke multi-step add flows):
 
 | Command | Description |
 |---------|-------------|
-| `/start <password>` | Register (one-time, password = `MEDIA_PASS`) |
-| `/movie <title>` | Search and add a movie |
-| `/series <title>` | Search and add a TV show |
+| `/movie <title>` | Search and add a movie (poster results, pick one) |
+| `/show <title>` | Search and add a TV show, then pick a season |
+| `/season <title>` | Download more seasons of an existing show |
+| `/downloads` | Show active downloads |
 | `/help` | Show available commands |
 
-**Monitor** sends automatic notifications (no commands needed):
+It also sends automatic notifications (no commands needed):
 - 📥 Download started (with file size)
 - ▶️ Ready to stream (at 5% — enough for sequential playback)
 - ⏳ Still downloading (after 10 minutes)
@@ -302,8 +304,9 @@ Movies are downloaded as **HD-1080p** with good audio preference:
 | `docker: command not found` | Docker not in PATH on Synology | Use full path: `/usr/local/bin/docker` |
 | `sudo: a terminal is required to read the password` | Can't use sudo non-interactively | SSH as root instead, or use `ssh -t` for interactive sudo |
 | qBittorrent WebUI unreachable from host | Port mapped but CSRF blocking | Access via `http://<nas-ip>:8080`, ensure `FIREWALL_INPUT_PORTS=8080` in Gluetun |
-| Searcharr crash loop: `'NoneType' ... 'startswith'` | Stale RADARR_API_KEY — Searcharr started before setup.sh updated .env | `docker compose up -d --force-recreate searcharr` after setup.sh completes |
 | False "service down" alerts from monitor | Health check getting HTTP 403 from qBittorrent CSRF protection | Fixed in monitor.py — any HTTP response (including 403) = service is up |
+| qBittorrent gone after NAS reboot | Docker restart policy ignores `depends_on`; qbittorrent starts before gluetun is healthy and dies | Handled by `mediastack-boot.service` (installed by setup.sh) — re-runs `compose up -d` at boot |
+| Telegram commands randomly ignored / adds don't download | A second bot process polling the same token (409 `Conflict` in logs) steals updates | Only monitor may use the token — `docker rm -f` any other bot container (e.g. old searcharr) |
 
 ### General Issues
 
@@ -313,7 +316,7 @@ Movies are downloaded as **HD-1080p** with good audio preference:
 | Radarr can't reach qBittorrent | Download client host must be `gluetun`, not `localhost` or `qbittorrent` |
 | Plex not showing movie | Trigger library scan: Settings → Manage → Libraries → Scan Library Files. File may still be downloading. |
 | Permissions errors | PUID/PGID must match across all containers. On Synology, typically `1026:100`. |
-| Telegram bot not responding | Check `docker compose logs searcharr` — usually stale API key, fix with `--force-recreate` |
+| Telegram bot not responding | Check `docker compose logs monitor` — look for 409 `Conflict` (second poller on the token) or stale API key, fix with `--force-recreate` |
 
 ## Common Commands
 
@@ -323,9 +326,9 @@ export PATH="/usr/local/bin:$PATH"
 
 docker compose up -d              # Start all
 docker compose down               # Stop all
-docker compose logs <service> -f  # View logs (gluetun, radarr, searcharr, monitor, etc.)
+docker compose logs <service> -f  # View logs (gluetun, radarr, monitor, etc.)
 docker compose up -d --build      # Rebuild after code changes (monitor)
-docker compose up -d --force-recreate searcharr  # Fix stale env vars
+docker compose up -d --force-recreate monitor  # Fix stale env vars
 ./setup.sh                        # Re-run setup (idempotent)
 
 # Verify VPN
@@ -354,7 +357,7 @@ When helping deploy or debug this stack:
 
 7. **Volume paths**: The compose file has dual paths (local `./` and Synology `/volume*/`). Use `sed` to switch: comment out `./` lines, uncomment `/volume*/` lines, replacing `volume1` with the correct volume number.
 
-8. **Searcharr timing**: Searcharr will crash-loop if it starts before setup.sh populates the Radarr API key. The setup script handles this with `--force-recreate`, but you may need to run it manually if the timing is off.
+8. **One bot per token**: Telegram allows a single `getUpdates` poller per bot token. Monitor owns the token; never run a second bot container (searcharr was retired for this). Symptom of a duplicate: 409 `Conflict` in logs, commands randomly ignored, shows added but never searched.
 
 9. **Health check false positives**: qBittorrent returns HTTP 403 for unauthenticated API requests due to CSRF protection. The monitor treats any HTTP response (including 403) as "service is up" — only connection failures trigger alerts.
 

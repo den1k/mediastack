@@ -864,25 +864,31 @@ else
 fi
 
 # ─────────────────────────────────────────────
-# 9. Restart Searcharr + Monitor
+# 9. Restart Monitor (Telegram bot)
+#   Searcharr was retired 2026-07-17: two bots polling getUpdates on one
+#   Telegram token 409-conflict each other and randomly split commands,
+#   breaking add flows. Monitor is the single bot; remove any leftover
+#   searcharr container so it can't steal updates.
 # ─────────────────────────────────────────────
 echo ""
-info "Restarting Searcharr and download monitor..."
-docker compose up -d --build --force-recreate searcharr monitor >/dev/null 2>&1
+info "Restarting Telegram bot (monitor)..."
+if docker ps -a --format '{{.Names}}' | grep -q '^searcharr$'; then
+    docker rm -f searcharr >/dev/null 2>&1
+    log "Removed retired searcharr container (conflicting Telegram poller)"
+fi
+docker compose up -d --build --force-recreate monitor >/dev/null 2>&1
 
-# Wait for Searcharr to stabilize
 for _try in $(seq 1 12); do
     sleep 5
-    SEARCHARR_STATUS=$(docker compose ps searcharr --format json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('State','unknown'))" 2>/dev/null || echo "unknown")
-    [ "$SEARCHARR_STATUS" = "running" ] && break
+    MONITOR_STATUS=$(docker compose ps monitor --format json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('State','unknown'))" 2>/dev/null || echo "unknown")
+    [ "$MONITOR_STATUS" = "running" ] && break
 done
 
-if [ "$SEARCHARR_STATUS" = "running" ]; then
-    log "Searcharr running (Telegram movie search)"
+if [ "$MONITOR_STATUS" = "running" ]; then
+    log "Monitor bot running (/movie /show /season /downloads + notifications)"
 else
-    warn "Searcharr may still be starting"
+    warn "Monitor may still be starting"
 fi
-log "Download monitor running (notifications at 0%/5%/10min/100%)"
 
 # Register Telegram bot commands + description
 if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
@@ -954,6 +960,40 @@ else
 fi
 
 # ─────────────────────────────────────────────
+# 11. Boot recovery (systemd) — Synology/Linux only
+#   qBittorrent (network_mode: service:gluetun) does not come back after a
+#   reboot: Docker restart policies ignore depends_on ordering, so qbittorrent
+#   starts before gluetun is healthy and dies (chronic 40h-outage bug,
+#   fixed 2026-07-15). A oneshot unit re-runs `compose up -d` at boot,
+#   which brings the stack up in proper dependency order.
+# ─────────────────────────────────────────────
+echo ""
+if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ] && [ "$(id -u)" = "0" ]; then
+    info "Installing boot recovery service..."
+    STACK_DIR="$(cd "$(dirname "$0")" && pwd)"
+    chmod +x "$STACK_DIR/boot-recover-mediastack.sh"
+    cat > /etc/systemd/system/mediastack-boot.service <<EOF
+[Unit]
+Description=Mediastack boot recovery (bring stack up so qBittorrent attaches to gluetun after reboot)
+After=pkg-ContainerManager-dockerd.service network-online.target
+Wants=network-online.target pkg-ContainerManager-dockerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$STACK_DIR/boot-recover-mediastack.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable mediastack-boot.service >/dev/null 2>&1
+    log "Boot recovery installed (mediastack-boot.service → $STACK_DIR/boot-recover-mediastack.sh)"
+else
+    warn "Skipping boot recovery install (needs root + systemd; on Synology run setup.sh as root)"
+fi
+
+# ─────────────────────────────────────────────
 # Summary
 # ─────────────────────────────────────────────
 echo ""
@@ -968,8 +1008,7 @@ echo "    Radarr:       http://localhost:7878"
 echo "    qBittorrent:  http://localhost:8080"
 echo "    Prowlarr:     http://localhost:9696"
 echo "    Plex:         http://localhost:32400/web"
-echo "    Searcharr:    Telegram bot (/movie to search)"
-echo "    Monitor:      Auto-notifications (0%/5%/10min/100%)"
+echo "    Monitor:      Telegram bot (/movie /show /season /downloads) + notifications"
 echo ""
 echo "  API Keys:"
 echo "    Radarr:   $RADARR_KEY"

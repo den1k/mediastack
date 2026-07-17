@@ -2,11 +2,13 @@
 config/gluetun/
 config/qbittorrent/
 config/radarr/
+config/sonarr/
 config/prowlarr/
 config/jellyfin/
-config/searcharr/data/
-config/searcharr/logs/
+config/plex/
+config/searcharr/
 media/
 __pycache__/
 *.pyc
-monitor/bot.py
+plexres.json
+pr.py

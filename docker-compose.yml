@@ -1,6 +1,6 @@
 # =============================================================================
 # Synology DS220+ Media Stack
-# Radarr + qBittorrent (VPN) + Prowlarr + Plex + Searcharr (Telegram)
+# Radarr + Sonarr + qBittorrent (VPN) + Prowlarr + Plex + Monitor (Telegram bot)
 #
 # Usage:
 #   Local testing:  docker compose up -d        (uses ./config/* paths)
@@ -197,7 +197,10 @@ services:
   plex:
     image: lscr.io/linuxserver/plex:latest
     container_name: plex
-    mem_limit: 768m
+    # Cap raised from 768m to 3g after the RAM upgrade to 10 GB (2026-07-08).
+    # 768m was an OOM band-aid for the old 1.7 GB NAS; it strangled transcoding.
+    # 3g gives HW transcode sessions ample headroom while still bounding Plex.
+    mem_limit: 3g
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -218,8 +221,8 @@ services:
       # - /volume1/media/downloads:/downloads
       # - /volume1/media/tv:/tv
     # Intel Quick Sync hardware transcoding (requires Plex Pass).
-    # HW transcode uses minimal RAM/CPU, avoiding the OOM crashes that
-    # software transcoding caused on this 1.7 GB NAS.
+    # HW transcode uses minimal RAM/CPU; combined with the 10 GB RAM upgrade
+    # this comfortably handles single-user transcoding without OOM crashes.
     devices:
       - /dev/dri:/dev/dri
     networks:
@@ -269,38 +272,18 @@ services:
   # ── /DISABLED ──
 
   # ===========================================================================
-  # SEARCHARR — Telegram Bot for adding movies via chat
-  # No WebUI — interacted with via Telegram only
+  # SEARCHARR — RETIRED (2026-07-17)
+  # Replaced by the custom monitor bot below, which covers the same commands
+  # plus notifications and Plex scans. Running both meant two bots polling
+  # getUpdates on one Telegram token; Telegram 409-conflicts the pollers and
+  # randomly splits commands/callbacks between them, which broke multi-step
+  # add flows (shows added but never searched). Never run a second bot
+  # process on this token.
   # ===========================================================================
-  searcharr:
-    image: toddrob/searcharr:latest
-    container_name: searcharr
-    depends_on:
-      - radarr
-    volumes:
-      # ── LOCAL TESTING ──
-      - ./config/searcharr/settings.py:/app/settings.py
-      - ./config/searcharr/data:/app/data
-      - ./config/searcharr/logs:/app/logs
-      # ── SYNOLOGY: uncomment below, comment above ──
-      # - /volume1/docker/mediastack/config/searcharr/settings.py:/app/settings.py
-      # - /volume1/docker/mediastack/config/searcharr/data:/app/data
-      # - /volume1/docker/mediastack/config/searcharr/logs:/app/logs
-    environment:
-      - TZ=${TZ}
-      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
-      - RADARR_API_KEY=${RADARR_API_KEY}
-      - SONARR_API_KEY=${SONARR_API_KEY}
-      - MEDIA_PASS=${MEDIA_PASS:-mediastack2026}
-    networks:
-      - mediastack
-    labels:
-      - "com.centurylinklabs.watchtower.scope=mediastack"
-    restart: unless-stopped
 
   # ===========================================================================
-  # MONITOR — Download progress notifications via Telegram
-  # Sends alerts at 0%, 5%, 100%, and if still downloading after 10 min
+  # MONITOR — Telegram bot: add movies/shows + download notifications
+  # /movie /show /season /downloads; alerts at 0%, 5%, 100%, 10-min stall
   # ===========================================================================
   monitor:
     build: ./monitor
