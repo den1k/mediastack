@@ -128,9 +128,16 @@ if [ -z "$QB_COOKIE" ]; then
 fi
 
 if [ -n "$QB_COOKIE" ]; then
-    # Set permanent password, download path, and disable seeding (ratio=0)
+    # Set permanent password, download path, and disable seeding (ratio=0).
+    # current_network_interface=tun0: bind libtorrent to gluetun's VPN
+    # interface so it re-binds when gluetun bounces the tunnel (otherwise
+    # qbit is left with dead sockets: "firewalled", 0 DHT nodes, all
+    # torrents silently stalled). Also acts as a second kill-switch.
+    # bypass_local_auth: lets the container healthcheck query the API
+    # without credentials; applies only to requests from inside the netns
+    # (LAN requests arrive via the docker bridge and still need auth).
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
-        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true,\"dont_count_slow_torrents\":true}" >/dev/null
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true,\"dont_count_slow_torrents\":true,\"current_network_interface\":\"tun0\",\"bypass_local_auth\":true}" >/dev/null
 
     # Create categories — downloads go directly to media folders
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \

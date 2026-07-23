@@ -100,6 +100,38 @@ services:
       # - /volume1/media/tv:/tv
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
+    restart: unless-stopped
+    # When gluetun's VPN healthcheck fails it bounces the tunnel in-place;
+    # qbit (sharing gluetun's netns) is left with sockets bound to the dead
+    # tun0 and stalls silently: connection "firewalled", dht_nodes 0, every
+    # torrent frozen — while plain curl from the same netns still works.
+    # So the healthcheck must ask qBittorrent for ITS OWN network view
+    # (DHT node count), not test generic connectivity. Requires the WebUI
+    # "bypass auth for localhost" setting. Autoheal restarts us on unhealthy.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:8080/api/v2/sync/maindata | grep -qE '\"dht_nodes\":[1-9]'"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
+
+  # ===========================================================================
+  # AUTOHEAL — Restarts unhealthy containers (Docker doesn't do this natively)
+  # Watches containers labeled autoheal=true; currently just qBittorrent,
+  # whose healthcheck catches the stale-tunnel stall after gluetun VPN bounces.
+  # ===========================================================================
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=30
+      - TZ=${TZ}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
 
   # ===========================================================================
