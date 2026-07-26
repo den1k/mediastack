@@ -361,8 +361,11 @@ services:
       # containrrr/watchtower 1.7.1 defaults to Docker API 1.25; newer Docker
       # daemons (Synology DSM, etc.) require >=1.40. Pin a modern version.
       - DOCKER_API_VERSION=1.43
-      # Check for updates weekly on Sunday at 4 AM
-      - WATCHTOWER_SCHEDULE=0 0 4 * * 0
+      # Check for updates weekly on Sunday at 4:23 AM. The odd minute is
+      # deliberate: at exactly 4:00 every Watchtower worldwide hammers
+      # ghcr.io/lscr.io and pulls fail with "toomanyrequests" burst limits
+      # (this silently blocked Plex updates for weeks in Jul 2026).
+      - WATCHTOWER_SCHEDULE=0 23 4 * * 0
       # Remove old images after updating
       - WATCHTOWER_CLEANUP=true
       # Only update containers in this compose project
