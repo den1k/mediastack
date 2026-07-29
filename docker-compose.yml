@@ -1,6 +1,6 @@
 # =============================================================================
 # Synology DS220+ Media Stack
-# Radarr + Sonarr + qBittorrent (VPN) + Prowlarr + Plex + Monitor (Telegram bot)
+# Radarr + Sonarr + qBittorrent (VPN) + Prowlarr + Plex + Jellyfin (SyncPlay) + Monitor (Telegram bot)
 #
 # Usage:
 #   Local testing:  docker compose up -d        (uses ./config/* paths)
@@ -263,45 +263,43 @@ services:
       - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
 
-  # ── DISABLED: replaced by Plex (uncomment to revert) ──
-  # # ===========================================================================
-  # # JELLYFIN — Media Server
-  # # WebUI: http://<host>:8096
-  # # ===========================================================================
-  # jellyfin:
-  #   image: jellyfin/jellyfin:latest
-  #   container_name: jellyfin
-  #   environment:
-  #     - PUID=${PUID}
-  #     - PGID=${PGID}
-  #     - TZ=${TZ}
-  #   ports:
-  #     - "8096:8096"
-  #     # Optional: DLNA discovery (requires host network or these ports)
-  #     # - "7359:7359/udp"
-  #     # - "1900:1900/udp"
-  #   volumes:
-  #     # ── LOCAL TESTING ──
-  #     - ./config/jellyfin:/config
-  #     - ./config/jellyfin/cache:/cache
-  #     - ./media/movies:/media/movies
-  #     - ./media/downloads:/media/downloads
-  #     - ./media/tv:/media/tv
-  #     # ── SYNOLOGY: uncomment below, comment above ──
-  #     # - /volume1/docker/mediastack/config/jellyfin:/config
-  #     # - /volume1/docker/mediastack/config/jellyfin/cache:/cache
-  #     # - /volume1/media/movies:/media/movies
-  #     # - /volume1/media/downloads:/media/downloads
-  #     # - /volume1/media/tv:/media/tv
-  #   # Uncomment for Intel Quick Sync hardware transcoding on Synology DS220+:
-  #   # devices:
-  #   #   - /dev/dri:/dev/dri
-  #   networks:
-  #     - mediastack
-  #   labels:
-  #     - "com.centurylinklabs.watchtower.scope=mediastack"
-  #   restart: unless-stopped
-  # ── /DISABLED ──
+  # ===========================================================================
+  # JELLYFIN — Watch-together (SyncPlay) server
+  # WebUI: http://<host>:8096
+  # Additive alongside Plex (Plex stays primary): read-only library mounts,
+  # no /downloads. Friends connect over Tailscale (no public exposure).
+  # Any SyncPlay group member can play/pause/seek for the whole group.
+  # ===========================================================================
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    container_name: jellyfin
+    # 2g cap: comfortable for QSV HW transcode sessions, bounded so Plex (3g)
+    # and the arr stack still fit in the NAS's 10 GB RAM.
+    mem_limit: 2g
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    ports:
+      - "8096:8096"
+    volumes:
+      # ── LOCAL TESTING ──
+      - ./config/jellyfin:/config
+      - ./media/movies:/media/movies:ro
+      - ./media/tv:/media/tv:ro
+      # ── SYNOLOGY: uncomment below, comment above ──
+      # - /volume2/docker/mediastack/config/jellyfin:/config
+      # - /volume1/media/movies:/media/movies:ro
+      # - /volume1/media/tv:/media/tv:ro
+    # Intel Quick Sync HW transcoding (free in Jellyfin, no Plex-Pass analog).
+    # Shared with Plex; both can transcode concurrently.
+    devices:
+      - /dev/dri:/dev/dri
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
 
   # ===========================================================================
   # SEARCHARR — RETIRED (2026-07-17)
