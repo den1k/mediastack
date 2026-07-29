@@ -289,8 +289,8 @@ services:
       - ./media/tv:/media/tv:ro
       # ── SYNOLOGY: uncomment below, comment above ──
       # - /volume2/docker/mediastack/config/jellyfin:/config
-      # - /volume1/media/movies:/media/movies:ro
-      # - /volume1/media/tv:/media/tv:ro
+      # - /volume2/moviesSSD:/media/movies:ro
+      # - /volume2/tvSSD:/media/tv:ro
     # Intel Quick Sync HW transcoding (free in Jellyfin, no Plex-Pass analog).
     # Shared with Plex; both can transcode concurrently.
     devices:
