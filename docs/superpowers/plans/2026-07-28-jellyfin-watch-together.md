@@ -13,7 +13,7 @@
 - Image: `lscr.io/linuxserver/jellyfin:latest` (linuxserver, matches stack convention: PUID/PGID env).
 - Port: `8096`. Memory cap: `mem_limit: 2g`. Watchtower label: `com.centurylinklabs.watchtower.scope=mediastack`.
 - Media mounts are **read-only** (`:ro`): `/media/movies`, `/media/tv`. **No** `/downloads` mount.
-- NAS: `ssh root@synas.local`, compose dir `/volume2/docker/mediastack/`, media on `/volume1/media/{movies,tv}` (verify before deploy). If `docker` is not in PATH over SSH, use `/usr/local/bin/docker`.
+- NAS: `ssh root@synas.local`, compose dir `/volume2/docker/mediastack/`, media on `/volume2/moviesSSD` and `/volume2/tvSSD` (verified 2026-07-28 — the repo's `/volume1/media/*` Synology comments are stale). If `docker` is not in PATH over SSH, use `/usr/local/bin/docker`.
 - HW transcoding: Intel QSV **standard mode** (kernel 4.4 — low-power mode may fail); tone mapping OFF.
 - Remote streaming bitrate cap: 8 Mbps (`RemoteClientBitrateLimit: 8000000`).
 - Plex is untouched. Jellyfin is additive only.
@@ -123,7 +123,7 @@ git commit -m "Add Jellyfin service for SyncPlay watch-together"
 - [ ] **Step 1: Verify NAS paths and back up the deployed compose file**
 
 ```bash
-ssh root@synas.local 'ls -d /volume1/media/movies /volume1/media/tv /volume2/docker/mediastack && cp /volume2/docker/mediastack/docker-compose.yml /volume2/docker/mediastack/docker-compose.yml.bak-$(date +%Y%m%d)'
+ssh root@synas.local 'ls -d /volume2/moviesSSD /volume2/tvSSD /volume2/docker/mediastack && cp /volume2/docker/mediastack/docker-compose.yml /volume2/docker/mediastack/docker-compose.yml.bak-$(date +%Y%m%d)'
 ```
 
 Expected: all three paths exist; backup created. If media paths differ, STOP and adjust the volume lines in the next step to the real paths.
@@ -136,13 +136,13 @@ Fetch, edit, push back (do not regenerate the whole file — the NAS copy is the
 scp root@synas.local:/volume2/docker/mediastack/docker-compose.yml "$SCRATCHPAD/nas-docker-compose.yml"
 ```
 
-Insert the Task 1 `jellyfin:` service block into `$SCRATCHPAD/nas-docker-compose.yml` (same position: after the `plex:` service), but with the **Synology volume lines active** and the local-testing lines removed:
+The NAS compose contains a stale, fully-commented legacy `jellyfin:` block ("replaced by Plex", image `jellyfin/jellyfin:latest`, no mem_limit, no `/dev/dri`) — delete it, then insert the Task 1 `jellyfin:` service block (same position: after the `plex:` service), with the **Synology volume lines active** and the local-testing lines removed:
 
 ```yaml
     volumes:
       - /volume2/docker/mediastack/config/jellyfin:/config
-      - /volume1/media/movies:/media/movies:ro
-      - /volume1/media/tv:/media/tv:ro
+      - /volume2/moviesSSD:/media/movies:ro
+      - /volume2/tvSSD:/media/tv:ro
 ```
 
 Everything else in the block is identical to Task 1. Then:
@@ -416,8 +416,8 @@ metadata:
 
 Jellyfin added 2026-07-28 for remote watch-together (Plex has no Watch Together
 since 2023; Swiftfin has no SyncPlay — see Swiftfin issue #688). Runs alongside
-Plex ([[plex-hw-transcoding]]), read-only mounts of /volume1/media/{movies,tv},
-QSV transcoding, 2g mem cap, remote bitrate capped at 8 Mbps.
+Plex ([[plex-hw-transcoding]]), read-only mounts of /volume2/moviesSSD and
+/volume2/tvSSD, QSV transcoding, 2g mem cap, remote bitrate capped at 8 Mbps.
 
 Friends: Tailscale device-share of the NAS ([[plex-tailscale-remote]],
 NAS = 100.75.249.0), Jellyfin accounts friend1/friend2, SyncPlay
