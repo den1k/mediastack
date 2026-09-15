@@ -1001,6 +1001,35 @@ else
 fi
 
 # ─────────────────────────────────────────────
+# 12. Inotify limits (Synology/Linux only)
+#   Stock DSM default (8192 watches / 128 instances) gets exhausted by
+#   Docker + the arr-stack + Plex sharing one system-wide pool. When that
+#   happens, Plex's EasyAudioEncoder (multichannel audio downmix, used by
+#   downloads/Sync and by Loudness/Intro-marker analysis) silently never
+#   sees the files it's watching for and hangs forever retrying "EAE
+#   timeout! EAE not running, or wrong folder?" every 5s. Plex's own
+#   library file-watcher (auto-scan on change) depends on the same pool
+#   too. Fixed 2026-09-14.
+# ─────────────────────────────────────────────
+echo ""
+if [ "$(id -u)" = "0" ] && command -v sysctl >/dev/null 2>&1; then
+    info "Raising inotify limits..."
+    mkdir -p /etc/sysctl.d
+    cat > /etc/sysctl.d/99-mediastack-inotify.conf <<EOF
+# Plex EasyAudioEncoder (EAE) and Plex's library file-watcher both need
+# inotify headroom on a box also running Docker + the arr-stack. See
+# setup.sh section 12 for context.
+fs.inotify.max_user_watches=524288
+fs.inotify.max_user_instances=1024
+fs.inotify.max_queued_events=65536
+EOF
+    sysctl --system >/dev/null 2>&1
+    log "Inotify limits raised and persisted (/etc/sysctl.d/99-mediastack-inotify.conf)"
+else
+    warn "Skipping inotify limit fix (needs root + sysctl; on Synology run setup.sh as root)"
+fi
+
+# ─────────────────────────────────────────────
 # Summary
 # ─────────────────────────────────────────────
 echo ""
