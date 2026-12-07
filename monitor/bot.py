@@ -6,7 +6,25 @@ Media Stack Telegram Bot
 - Auto-notifications at download start, 5%, and completion
 """
 
-import os, time, json, urllib.request, urllib.parse, logging
+import os, time, json, urllib.request, logging
+
+from media import (
+    api_request,
+    radarr_get,
+    sonarr_get,
+    search_shows,
+    add_show,
+    monitor_season,
+    get_season_info,
+    search_movies,
+    add_movie,
+    qb_login,
+    qb_torrents,
+    format_size,
+    format_speed,
+    format_eta,
+    get_poster_url,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("bot")
@@ -14,14 +32,8 @@ log = logging.getLogger("bot")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 ALLOWED_USERS = set(filter(None, os.environ.get("TELEGRAM_CHAT_ID", "").split(",")))
-RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878")
 RADARR_KEY = os.environ.get("RADARR_API_KEY", "")
-SONARR_URL = os.environ.get("SONARR_URL", "http://sonarr:8989")
 SONARR_KEY = os.environ.get("SONARR_API_KEY", "")
-QB_URL = os.environ.get("QB_URL", "http://gluetun:8080")
-QB_USER = os.environ.get("QB_USER", "admin")
-QB_PASS = os.environ.get("QB_PASS", "mediastack2026")
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
 
 # State
 pending_searches = {}  # chat_id -> list of search results
@@ -30,27 +42,7 @@ pending_season_picks = {}   # chat_id -> {"series_id": int, "title": str}
 bot_offset = 0
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def api_request(url, data=None, headers=None, method=None):
-    """Generic HTTP request, returns parsed JSON or None."""
-    if data is not None and isinstance(data, (dict, list)):
-        data = json.dumps(data).encode()
-        headers = headers or {}
-        headers["Content-Type"] = "application/json"
-    elif data is not None and isinstance(data, str):
-        data = data.encode()
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    try:
-        resp = urllib.request.urlopen(req, timeout=15)
-        body = resp.read()
-        return json.loads(body) if body else None
-    except urllib.error.HTTPError as e:
-        log.error(f"HTTP {e.code} for {url}: {e.read().decode()[:200]}")
-    except Exception as e:
-        log.error(f"Request failed {url}: {e}")
-    return None
-
+# ── Telegram helpers ─────────────────────────────────────────────────────────
 
 def tg_send(chat_id, text, reply_markup=None):
     """Send a Telegram message."""
@@ -106,215 +98,6 @@ def tg_finalize(chat_id, msg_id, text):
         tg_edit_message(chat_id, msg_id, text)
 
 
-def format_size(b):
-    for unit in ["B", "KB", "MB", "GB"]:
-        if abs(b) < 1024:
-            return f"{b:.1f} {unit}"
-        b /= 1024
-    return f"{b:.1f} TB"
-
-
-def format_speed(bps):
-    return f"{format_size(bps)}/s"
-
-
-def format_eta(seconds):
-    if seconds <= 0 or seconds > 8640000:
-        return "unknown"
-    h, r = divmod(seconds, 3600)
-    m, s = divmod(r, 60)
-    return f"{int(h)}h {int(m)}m" if h > 0 else f"{int(m)}m {int(s)}s"
-
-
-# ── Radarr ───────────────────────────────────────────────────────────────────
-
-def radarr_get(endpoint):
-    return api_request(f"{RADARR_URL}/api/v3/{endpoint}",
-                       headers={"X-Api-Key": RADARR_KEY})
-
-
-def radarr_post(endpoint, data):
-    return api_request(f"{RADARR_URL}/api/v3/{endpoint}", data=data,
-                       headers={"X-Api-Key": RADARR_KEY})
-
-
-# ── Sonarr ──────────────────────────────────────────────────────────────────
-
-def sonarr_get(endpoint):
-    return api_request(f"{SONARR_URL}/api/v3/{endpoint}",
-                       headers={"X-Api-Key": SONARR_KEY})
-
-
-def sonarr_post(endpoint, data):
-    return api_request(f"{SONARR_URL}/api/v3/{endpoint}", data=data,
-                       headers={"X-Api-Key": SONARR_KEY})
-
-
-def sonarr_put(endpoint, data):
-    return api_request(f"{SONARR_URL}/api/v3/{endpoint}", data=data,
-                       headers={"X-Api-Key": SONARR_KEY}, method="PUT")
-
-
-def search_shows(query):
-    encoded = urllib.parse.quote(query)
-    return sonarr_get(f"series/lookup?term={encoded}") or []
-
-
-def add_show(tvdb_id, lookup_result):
-    """Add a show to Sonarr with all seasons unmonitored."""
-    roots = sonarr_get("rootfolder") or []
-    if not roots:
-        return None, "No root folder configured in Sonarr"
-
-    profiles = sonarr_get("qualityprofile") or []
-    profile_id = 4  # HD-1080p
-    if not any(p["id"] == 4 for p in profiles):
-        profile_id = profiles[0]["id"] if profiles else 1
-
-    existing = sonarr_get("series") or []
-    for s in existing:
-        if s.get("tvdbId") == tvdb_id:
-            return s, "already_exists"
-
-    show = lookup_result.copy()
-    show["qualityProfileId"] = profile_id
-    show["rootFolderPath"] = roots[0]["path"]
-    show["monitored"] = True
-    show["seasonFolder"] = True
-    show["addOptions"] = {"monitor": "none"}
-    for season in show.get("seasons", []):
-        season["monitored"] = False
-
-    result = sonarr_post("series", show)
-    if result and result.get("id"):
-        return result, "added"
-    return None, "Failed to add show"
-
-
-def monitor_season(series_id, season_number):
-    """Set a season to monitored and trigger a search."""
-    series = sonarr_get(f"series/{series_id}")
-    if not series:
-        return False
-
-    # Sonarr forces series-level monitored=False when a show is added with
-    # addOptions {"monitor": "none"} (see add_show). Without restoring it here,
-    # the season search runs once but RSS/auto-search never picks the show up.
-    series["monitored"] = True
-    for season in series.get("seasons", []):
-        if season["seasonNumber"] == season_number:
-            season["monitored"] = True
-
-    sonarr_put(f"series/{series_id}", series)
-
-    sonarr_post("command", {
-        "name": "SeasonSearch",
-        "seriesId": series_id,
-        "seasonNumber": season_number,
-    })
-    return True
-
-
-def get_season_info(series):
-    """Build season display info from a series object."""
-    seasons = []
-    for s in series.get("seasons", []):
-        num = s["seasonNumber"]
-        if num == 0:
-            continue
-        monitored = s.get("monitored", False)
-        stats = s.get("statistics", {})
-        total_eps = stats.get("totalEpisodeCount", 0)
-        have_eps = stats.get("episodeFileCount", 0)
-        pct = stats.get("percentOfEpisodes", 0)
-        seasons.append({
-            "number": num,
-            "monitored": monitored,
-            "total_eps": total_eps,
-            "have_eps": have_eps,
-            "pct": pct,
-        })
-    return seasons
-
-
-def search_movies(query):
-    """Search for movies via Radarr."""
-    encoded = urllib.parse.quote(query)
-    return radarr_get(f"movie/lookup?term={encoded}") or []
-
-
-def add_movie(tmdb_id, title, year):
-    """Add a movie to Radarr."""
-    # Get root folder
-    roots = radarr_get("rootfolder") or []
-    if not roots:
-        return False, "No root folder configured in Radarr"
-
-    root_path = roots[0]["path"]
-
-    # Get quality profile (prefer HD-1080p = id 4)
-    profiles = radarr_get("qualityprofile") or []
-    profile_id = 4  # HD-1080p
-    if not any(p["id"] == 4 for p in profiles):
-        profile_id = profiles[0]["id"] if profiles else 1
-
-    # Check if already exists
-    existing = radarr_get("movie") or []
-    for m in existing:
-        if m.get("tmdbId") == tmdb_id:
-            return False, f"Already in library: {title}"
-
-    # Look up full movie info
-    results = search_movies(f"tmdb:{tmdb_id}")
-    if not results:
-        return False, "Could not find movie details"
-
-    movie = results[0]
-    movie["qualityProfileId"] = profile_id
-    movie["rootFolderPath"] = root_path
-    movie["monitored"] = True
-    movie["addOptions"] = {"searchForMovie": True}
-
-    result = radarr_post("movie", movie)
-    if result and result.get("id"):
-        return True, f"Added and searching: {title} ({year})"
-    return False, "Failed to add movie"
-
-
-# ── qBittorrent ──────────────────────────────────────────────────────────────
-
-_qb_cookie = None
-
-def qb_login():
-    global _qb_cookie
-    data = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
-    req = urllib.request.Request(f"{QB_URL}/api/v2/auth/login", data=data)
-    try:
-        resp = urllib.request.urlopen(req, timeout=10)
-        for cookie in resp.headers.get_all("Set-Cookie") or []:
-            if "SID=" in cookie:
-                _qb_cookie = cookie.split(";")[0]
-                return True
-    except Exception as e:
-        log.error(f"qBittorrent login failed: {e}")
-    return False
-
-
-def qb_torrents():
-    global _qb_cookie
-    if not _qb_cookie:
-        if not qb_login():
-            return []
-    req = urllib.request.Request(f"{QB_URL}/api/v2/torrents/info")
-    req.add_header("Cookie", _qb_cookie)
-    try:
-        resp = urllib.request.urlopen(req, timeout=10)
-        return json.loads(resp.read())
-    except Exception:
-        _qb_cookie = None
-        return []
-
-
 # ── Bot Command Handlers ────────────────────────────────────────────────────
 
 def handle_start(chat_id):
@@ -327,16 +110,6 @@ def handle_start(chat_id):
         "/downloads — show active downloads\n"
         "/help — show this message"
     ))
-
-
-def get_poster_url(result):
-    url = result.get("remotePoster", "")
-    if not url:
-        for img in result.get("images", []):
-            if img.get("coverType") == "poster" and img.get("remoteUrl"):
-                url = img["remoteUrl"]
-                break
-    return url
 
 
 def build_movie_carousel(results, index):

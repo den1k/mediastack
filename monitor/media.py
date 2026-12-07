@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""
+Shared Radarr / Sonarr / qBittorrent helpers.
+
+Used by the Telegram bot (bot.py) and the authenticated HTTP/MCP API (api.py).
+Keep add/search behaviour identical to the Telegram flow so both paths drive
+the same pipeline.
+"""
+
+import json
+import logging
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+
+log = logging.getLogger("media")
+
+RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878")
+RADARR_KEY = os.environ.get("RADARR_API_KEY", "")
+SONARR_URL = os.environ.get("SONARR_URL", "http://sonarr:8989")
+SONARR_KEY = os.environ.get("SONARR_API_KEY", "")
+QB_URL = os.environ.get("QB_URL", "http://gluetun:8080")
+QB_USER = os.environ.get("QB_USER", "admin")
+QB_PASS = os.environ.get("QB_PASS", "mediastack2026")
+
+ACTIVE_STATES = ("downloading", "stalledDL", "metaDL", "forcedDL", "queuedDL")
+HD1080_PROFILE_ID = 4
+
+_qb_cookie = None
+
+
+# ── HTTP ─────────────────────────────────────────────────────────────────────
+
+def api_request(url, data=None, headers=None, method=None):
+    """Generic HTTP request, returns parsed JSON or None."""
+    if data is not None and isinstance(data, (dict, list)):
+        data = json.dumps(data).encode()
+        headers = headers or {}
+        headers["Content-Type"] = "application/json"
+    elif data is not None and isinstance(data, str):
+        data = data.encode()
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=15)
+        body = resp.read()
+        return json.loads(body) if body else None
+    except urllib.error.HTTPError as e:
+        log.error(f"HTTP {e.code} for {url}: {e.read().decode()[:200]}")
+    except Exception as e:
+        log.error(f"Request failed {url}: {e}")
+    return None
+
+
+def format_size(b):
+    for unit in ["B", "KB", "MB", "GB"]:
+        if abs(b) < 1024:
+            return f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} TB"
+
+
+def format_speed(bps):
+    return f"{format_size(bps)}/s"
+
+
+def format_eta(seconds):
+    if seconds <= 0 or seconds > 8640000:
+        return "unknown"
+    h, r = divmod(seconds, 3600)
+    m, s = divmod(r, 60)
+    return f"{int(h)}h {int(m)}m" if h > 0 else f"{int(m)}m {int(s)}s"
+
+
+def get_poster_url(result):
+    url = result.get("remotePoster", "")
+    if not url:
+        for img in result.get("images", []):
+            if img.get("coverType") == "poster" and img.get("remoteUrl"):
+                url = img["remoteUrl"]
+                break
+    return url
+
+
+def _pick_quality_profile(profiles):
+    if any(p["id"] == HD1080_PROFILE_ID for p in profiles):
+        return HD1080_PROFILE_ID
+    return profiles[0]["id"] if profiles else 1
+
+
+# ── Radarr ───────────────────────────────────────────────────────────────────
+
+def radarr_get(endpoint):
+    return api_request(f"{RADARR_URL}/api/v3/{endpoint}",
+                       headers={"X-Api-Key": RADARR_KEY})
+
+
+def radarr_post(endpoint, data):
+    return api_request(f"{RADARR_URL}/api/v3/{endpoint}", data=data,
+                       headers={"X-Api-Key": RADARR_KEY})
+
+
+# ── Sonarr ──────────────────────────────────────────────────────────────────
+
+def sonarr_get(endpoint):
+    return api_request(f"{SONARR_URL}/api/v3/{endpoint}",
+                       headers={"X-Api-Key": SONARR_KEY})
+
+
+def sonarr_post(endpoint, data):
+    return api_request(f"{SONARR_URL}/api/v3/{endpoint}", data=data,
+                       headers={"X-Api-Key": SONARR_KEY})
+
+
+def sonarr_put(endpoint, data):
+    return api_request(f"{SONARR_URL}/api/v3/{endpoint}", data=data,
+                       headers={"X-Api-Key": SONARR_KEY}, method="PUT")
+
+
+def search_shows(query):
+    encoded = urllib.parse.quote(query)
+    return sonarr_get(f"series/lookup?term={encoded}") or []
+
+
+def add_show(tvdb_id, lookup_result):
+    """Add a show to Sonarr with all seasons unmonitored."""
+    roots = sonarr_get("rootfolder") or []
+    if not roots:
+        return None, "No root folder configured in Sonarr"
+
+    profiles = sonarr_get("qualityprofile") or []
+    profile_id = _pick_quality_profile(profiles)
+
+    existing = sonarr_get("series") or []
+    for s in existing:
+        if s.get("tvdbId") == tvdb_id:
+            return s, "already_exists"
+
+    show = lookup_result.copy()
+    show["qualityProfileId"] = profile_id
+    show["rootFolderPath"] = roots[0]["path"]
+    show["monitored"] = True
+    show["seasonFolder"] = True
+    show["addOptions"] = {"monitor": "none"}
+    for season in show.get("seasons", []):
+        season["monitored"] = False
+
+    result = sonarr_post("series", show)
+    if result and result.get("id"):
+        return result, "added"
+    return None, "Failed to add show"
+
+
+def monitor_season(series_id, season_number):
+    """Set a season to monitored and trigger a search."""
+    series = sonarr_get(f"series/{series_id}")
+    if not series:
+        return False
+
+    # Sonarr forces series-level monitored=False when a show is added with
+    # addOptions {"monitor": "none"} (see add_show). Without restoring it here,
+    # the season search runs once but RSS/auto-search never picks the show up.
+    series["monitored"] = True
+    for season in series.get("seasons", []):
+        if season["seasonNumber"] == season_number:
+            season["monitored"] = True
+
+    sonarr_put(f"series/{series_id}", series)
+
+    sonarr_post("command", {
+        "name": "SeasonSearch",
+        "seriesId": series_id,
+        "seasonNumber": season_number,
+    })
+    return True
+
+
+def get_season_info(series):
+    """Build season display info from a series object."""
+    seasons = []
+    for s in series.get("seasons", []):
+        num = s["seasonNumber"]
+        if num == 0:
+            continue
+        monitored = s.get("monitored", False)
+        stats = s.get("statistics", {})
+        total_eps = stats.get("totalEpisodeCount", 0)
+        have_eps = stats.get("episodeFileCount", 0)
+        pct = stats.get("percentOfEpisodes", 0)
+        seasons.append({
+            "number": num,
+            "monitored": monitored,
+            "total_eps": total_eps,
+            "have_eps": have_eps,
+            "pct": pct,
+        })
+    return seasons
+
+
+def search_movies(query):
+    """Search for movies via Radarr."""
+    encoded = urllib.parse.quote(query)
+    return radarr_get(f"movie/lookup?term={encoded}") or []
+
+
+def add_movie(tmdb_id, title, year):
+    """Add a movie to Radarr."""
+    # Get root folder
+    roots = radarr_get("rootfolder") or []
+    if not roots:
+        return False, "No root folder configured in Radarr"
+
+    root_path = roots[0]["path"]
+
+    # Get quality profile (prefer HD-1080p = id 4)
+    profiles = radarr_get("qualityprofile") or []
+    profile_id = _pick_quality_profile(profiles)
+
+    # Check if already exists
+    existing = radarr_get("movie") or []
+    for m in existing:
+        if m.get("tmdbId") == tmdb_id:
+            return False, f"Already in library: {title}"
+
+    # Look up full movie info
+    results = search_movies(f"tmdb:{tmdb_id}")
+    if not results:
+        return False, "Could not find movie details"
+
+    movie = results[0]
+    movie["qualityProfileId"] = profile_id
+    movie["rootFolderPath"] = root_path
+    movie["monitored"] = True
+    movie["addOptions"] = {"searchForMovie": True}
+
+    result = radarr_post("movie", movie)
+    if result and result.get("id"):
+        return True, f"Added and searching: {title} ({year})"
+    return False, "Failed to add movie"
+
+
+# ── qBittorrent ──────────────────────────────────────────────────────────────
+
+def qb_login():
+    global _qb_cookie
+    data = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
+    req = urllib.request.Request(f"{QB_URL}/api/v2/auth/login", data=data)
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        for cookie in resp.headers.get_all("Set-Cookie") or []:
+            if "SID=" in cookie:
+                _qb_cookie = cookie.split(";")[0]
+                return True
+    except Exception as e:
+        log.error(f"qBittorrent login failed: {e}")
+    return False
+
+
+def qb_torrents():
+    global _qb_cookie
+    if not _qb_cookie:
+        if not qb_login():
+            return []
+    req = urllib.request.Request(f"{QB_URL}/api/v2/torrents/info")
+    req.add_header("Cookie", _qb_cookie)
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        return json.loads(resp.read())
+    except Exception:
+        _qb_cookie = None
+        return []
+
+
+# ── Agent-facing summaries (used by api.py; Telegram still uses raw lookup) ──
+
+def _truncate(text, limit=500):
+    text = text or ""
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
+def library_movie_ids():
+    return {m.get("tmdbId") for m in (radarr_get("movie") or []) if m.get("tmdbId")}
+
+
+def library_show_ids():
+    return {s.get("tvdbId") for s in (sonarr_get("series") or []) if s.get("tvdbId")}
+
+
+def summarize_movie(m, in_library=None):
+    tmdb_id = m.get("tmdbId")
+    if in_library is None:
+        in_library = False
+    return {
+        "type": "movie",
+        "title": m.get("title", "Unknown"),
+        "year": m.get("year"),
+        "tmdbId": tmdb_id,
+        "imdbId": m.get("imdbId"),
+        "overview": _truncate(m.get("overview", "")),
+        "poster": get_poster_url(m) or None,
+        "inLibrary": bool(in_library),
+        "status": m.get("status"),
+        "hasFile": bool(m.get("hasFile")),
+    }
+
+
+def summarize_show(s, in_library=None):
+    tvdb_id = s.get("tvdbId")
+    if in_library is None:
+        in_library = False
+    return {
+        "type": "show",
+        "title": s.get("title", "Unknown"),
+        "year": s.get("year"),
+        "tvdbId": tvdb_id,
+        "imdbId": s.get("imdbId"),
+        "network": s.get("network") or None,
+        "overview": _truncate(s.get("overview", "")),
+        "poster": get_poster_url(s) or None,
+        "inLibrary": bool(in_library),
+        "status": s.get("status"),
+        "seasons": get_season_info(s) if s.get("id") else None,
+    }
+
+
+def search_media(query, media_type="all", limit=8):
+    """Search movies and/or shows. Returns summarized candidates."""
+    query = (query or "").strip()
+    if not query:
+        return {"ok": False, "error": "query is required"}
+    media_type = (media_type or "all").lower()
+    if media_type not in ("movie", "show", "all"):
+        return {"ok": False, "error": "type must be movie, show, or all"}
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 8
+    limit = max(1, min(limit, 20))
+
+    results = []
+    if media_type in ("movie", "all"):
+        known = library_movie_ids()
+        for m in search_movies(query)[:limit]:
+            results.append(summarize_movie(m, in_library=m.get("tmdbId") in known))
+    if media_type in ("show", "all"):
+        known = library_show_ids()
+        for s in search_shows(query)[:limit]:
+            results.append(summarize_show(s, in_library=s.get("tvdbId") in known))
+    return {"ok": True, "query": query, "type": media_type, "results": results}
+
+
+def _normalize_seasons(seasons, available):
+    """Return a list of season numbers, or (None, error)."""
+    if seasons is None:
+        return [], None
+    if isinstance(seasons, str) and seasons.lower() == "all":
+        return [s["number"] for s in available], None
+    if not isinstance(seasons, list):
+        return None, "seasons must be a list of integers or \"all\""
+    out = []
+    available_nums = {s["number"] for s in available}
+    for item in seasons:
+        try:
+            num = int(item)
+        except (TypeError, ValueError):
+            return None, f"invalid season number: {item!r}"
+        if num == 0:
+            continue
+        if available and num not in available_nums:
+            return None, f"season {num} does not exist for this show"
+        out.append(num)
+    return out, None
+
+
+def request_movie(tmdb_id):
+    try:
+        tmdb_id = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tmdbId must be an integer"}
+
+    results = search_movies(f"tmdb:{tmdb_id}")
+    if not results:
+        return {"ok": False, "error": f"Movie not found for tmdbId {tmdb_id}"}
+    movie = results[0]
+    title = movie.get("title", "Unknown")
+    year = movie.get("year", "?")
+    ok, msg = add_movie(tmdb_id, title, year)
+    already = (not ok) and msg.startswith("Already in library")
+    return {
+        "ok": ok or already,
+        "alreadyExists": already,
+        "message": msg,
+        "type": "movie",
+        "title": title,
+        "year": year,
+        "tmdbId": tmdb_id,
+    }
+
+
+def request_show(tvdb_id, seasons=None):
+    try:
+        tvdb_id = int(tvdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tvdbId must be an integer"}
+
+    results = search_shows(f"tvdb:{tvdb_id}")
+    if not results:
+        return {"ok": False, "error": f"Show not found for tvdbId {tvdb_id}"}
+    lookup = results[0]
+    title = lookup.get("title", "Unknown")
+    year = lookup.get("year", "?")
+
+    result, status = add_show(tvdb_id, lookup)
+    if result is None:
+        return {"ok": False, "error": status, "type": "show", "title": title, "tvdbId": tvdb_id}
+
+    series_id = result["id"]
+    series = sonarr_get(f"series/{series_id}") or result
+    available = get_season_info(series)
+    season_nums, err = _normalize_seasons(seasons, available)
+    if err:
+        return {"ok": False, "error": err, "type": "show", "title": title, "tvdbId": tvdb_id, "seasons": available}
+
+    monitored = []
+    if season_nums:
+        for num in season_nums:
+            if monitor_season(series_id, num):
+                monitored.append(num)
+        series = sonarr_get(f"series/{series_id}") or series
+        available = get_season_info(series)
+
+    added = status == "added"
+    if season_nums:
+        message = (
+            f"{'Added' if added else 'Already in library'}: {title} ({year}). "
+            f"Searching seasons: {', '.join(str(n) for n in monitored)}"
+        )
+    elif added:
+        message = (
+            f"Added {title} ({year}) with no seasons downloading yet. "
+            "Call request again with seasons (list of numbers, or \"all\")."
+        )
+    else:
+        message = (
+            f"{title} is already in your library. "
+            "Pass seasons to download (list of numbers, or \"all\")."
+        )
+
+    return {
+        "ok": True,
+        "alreadyExists": status == "already_exists",
+        "message": message,
+        "type": "show",
+        "title": title,
+        "year": year,
+        "tvdbId": tvdb_id,
+        "seriesId": series_id,
+        "seasonsRequested": monitored,
+        "seasons": available,
+    }
+
+
+def request_media(media_type, tmdb_id=None, tvdb_id=None, seasons=None):
+    media_type = (media_type or "").lower()
+    if media_type == "movie":
+        if tmdb_id is None:
+            return {"ok": False, "error": "tmdbId is required for movies"}
+        return request_movie(tmdb_id)
+    if media_type == "show":
+        if tvdb_id is None:
+            return {"ok": False, "error": "tvdbId is required for shows"}
+        return request_show(tvdb_id, seasons=seasons)
+    return {"ok": False, "error": "type must be movie or show"}
+
+
+def _torrent_snapshot(t):
+    pct = (t.get("progress") or 0) * 100
+    return {
+        "name": t.get("name"),
+        "state": t.get("state"),
+        "progress": round(pct, 1),
+        "size": format_size(t.get("total_size", 0)),
+        "speed": format_speed(t.get("dlspeed", 0)),
+        "eta": format_eta(t.get("eta", 0)),
+        "category": t.get("category") or None,
+        "hash": t.get("hash"),
+    }
+
+
+def list_downloads():
+    torrents = qb_torrents()
+    active = [t for t in torrents if t.get("state") in ACTIVE_STATES]
+    return {
+        "ok": True,
+        "count": len(active),
+        "downloads": [_torrent_snapshot(t) for t in active],
+    }
+
+
+def _queue_records(kind):
+    getter = radarr_get if kind == "movie" else sonarr_get
+    payload = getter("queue") or {}
+    if isinstance(payload, list):
+        return payload
+    return payload.get("records") or []
+
+
+def _match_torrents(title):
+    if not title:
+        return []
+    needle = title.lower()
+    out = []
+    for t in qb_torrents():
+        name = (t.get("name") or "").lower()
+        if needle in name or name in needle:
+            out.append(_torrent_snapshot(t))
+    return out
+
+
+def get_movie_status(tmdb_id):
+    try:
+        tmdb_id = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tmdbId must be an integer"}
+
+    movie = None
+    for m in radarr_get("movie") or []:
+        if m.get("tmdbId") == tmdb_id:
+            movie = m
+            break
+    if not movie:
+        return {
+            "ok": True,
+            "type": "movie",
+            "tmdbId": tmdb_id,
+            "state": "not_requested",
+            "message": "Not in Radarr library. Search then request it.",
+        }
+
+    title = movie.get("title", "Unknown")
+    queue_hit = None
+    for rec in _queue_records("movie"):
+        rec_movie = rec.get("movie") or {}
+        if rec_movie.get("tmdbId") == tmdb_id or rec.get("movieId") == movie.get("id"):
+            queue_hit = rec
+            break
+
+    if movie.get("hasFile"):
+        state = "available"
+        message = f"{title} is on disk and should be on Plex."
+    elif queue_hit:
+        state = "downloading"
+        message = f"{title} is downloading ({queue_hit.get('status') or 'queued'})."
+    elif movie.get("monitored"):
+        state = "searching"
+        message = f"{title} is in the library and Radarr is searching."
+    else:
+        state = "unmonitored"
+        message = f"{title} is in the library but not monitored."
+
+    return {
+        "ok": True,
+        "type": "movie",
+        "title": title,
+        "year": movie.get("year"),
+        "tmdbId": tmdb_id,
+        "state": state,
+        "hasFile": bool(movie.get("hasFile")),
+        "monitored": bool(movie.get("monitored")),
+        "message": message,
+        "downloads": _match_torrents(title),
+    }
+
+
+def get_show_status(tvdb_id):
+    try:
+        tvdb_id = int(tvdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tvdbId must be an integer"}
+
+    series = None
+    for s in sonarr_get("series") or []:
+        if s.get("tvdbId") == tvdb_id:
+            series = s
+            break
+    if not series:
+        return {
+            "ok": True,
+            "type": "show",
+            "tvdbId": tvdb_id,
+            "state": "not_requested",
+            "message": "Not in Sonarr library. Search then request it.",
+        }
+
+    title = series.get("title", "Unknown")
+    seasons = get_season_info(series)
+    stats = series.get("statistics") or {}
+    monitored_seasons = [s for s in seasons if s["monitored"]]
+    if stats.get("percentOfEpisodes", 0) >= 100 and monitored_seasons:
+        state = "available"
+        message = f"{title} requested seasons are on disk."
+    elif any(s["monitored"] and s["have_eps"] < s["total_eps"] for s in seasons):
+        state = "downloading"
+        message = f"{title} has monitored seasons still downloading."
+    elif monitored_seasons:
+        state = "searching"
+        message = f"{title} has monitored seasons; Sonarr is searching."
+    else:
+        state = "idle"
+        message = f"{title} is in the library with no seasons monitored."
+
+    return {
+        "ok": True,
+        "type": "show",
+        "title": title,
+        "year": series.get("year"),
+        "tvdbId": tvdb_id,
+        "seriesId": series.get("id"),
+        "state": state,
+        "message": message,
+        "seasons": seasons,
+        "downloads": _match_torrents(title),
+    }
+
+
+def get_request_status(media_type=None, tmdb_id=None, tvdb_id=None):
+    """Status of a requested title, or all active downloads if no id given."""
+    media_type = (media_type or "").lower() or None
+    if tmdb_id is not None or media_type == "movie":
+        if tmdb_id is None:
+            return {"ok": False, "error": "tmdbId is required for movie status"}
+        return get_movie_status(tmdb_id)
+    if tvdb_id is not None or media_type == "show":
+        if tvdb_id is None:
+            return {"ok": False, "error": "tvdbId is required for show status"}
+        return get_show_status(tvdb_id)
+    downloads = list_downloads()
+    return {
+        "ok": True,
+        "state": "downloads",
+        "message": f"{downloads['count']} active download(s).",
+        "downloads": downloads["downloads"],
+    }
