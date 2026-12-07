@@ -5,10 +5,13 @@ Text a movie title on Telegram → auto-download via VPN → stream on Plex.
 ## How It Works
 
 ```
-You (Telegram)
+You (Telegram)  or  Grok / LLM assistant (HTTP or MCP)
   │
-  ├─→ /movie Interstellar   (or /show, /season)
+  ├─→ Telegram: /movie Interstellar   (or /show, /season)
   │     └─→ Monitor bot searches Radarr/Sonarr → shows results with posters → you pick one
+  │
+  ├─→ Assistant: search_media → request_media → get_request_status
+  │     └─→ Same monitor helpers (Radarr/Sonarr add + search) over an authenticated API
   │
   ├─→ Radarr finds torrents via Prowlarr indexers
   │     └─→ Sends to qBittorrent (routed through VPN)
@@ -34,7 +37,7 @@ You (Telegram)
 | **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr and Sonarr. | 9696 |
 | **Plex** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred. Hardware transcoding requires **Plex Pass** (Jellyfin offered this free — see Hardware Transcoding section). | 32400 |
 | **Jellyfin** | Second media server, used for SyncPlay watch-together sessions with friends. QSV hardware transcoding enabled. Remote access via Tailscale: `http://synas.taileb2294.ts.net:8096` (or `http://100.75.249.0:8096` by tailnet IP). | 8096 |
-| **Monitor** | Telegram bot + download tracker. `/movie <title>`, `/show <title>`, `/season`, `/downloads` with poster images. Sends notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. *(Replaced Searcharr 2026-07-17 — two bots on one Telegram token 409-conflict and randomly split commands.)* | — |
+| **Monitor** | Telegram bot + download tracker + authenticated HTTP/MCP API for Grok/LLM assistants. `/movie <title>`, `/show <title>`, `/season`, `/downloads` with poster images. Sends notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. Bot API reuses the same Radarr/Sonarr add path as Telegram. *(Replaced Searcharr 2026-07-17 — two bots on one Telegram token 409-conflict and randomly split commands.)* | 8787 |
 | **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
 
 ## Local Setup (Testing on Your Computer)
@@ -126,7 +129,7 @@ DEST=/volume2/docker/mediastack
 for f in .env.example docker-compose.yml setup.sh README.md boot-recover-mediastack.sh; do
     cat $f | ssh $NAS "cat > $DEST/$f"
 done
-for f in Dockerfile monitor.py bot.py; do
+for f in Dockerfile start.py monitor.py bot.py media.py api.py; do
     cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
 done
 ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
@@ -174,6 +177,7 @@ Services should be accessible at:
 | Sonarr | `http://<nas-ip>:8989` | `http://synas.taileb2294.ts.net:8989` |
 | qBittorrent | `http://<nas-ip>:8080` | `http://synas.taileb2294.ts.net:8080` |
 | Prowlarr | `http://<nas-ip>:9696` | `http://synas.taileb2294.ts.net:9696` |
+| Bot API | `http://<nas-ip>:8787` | `http://synas.taileb2294.ts.net:8787` — Bearer `BOT_API_TOKEN`; see [AI assistant / Grok Bot](#ai-assistant--grok-bot) |
 
 **No login.** Radarr, Sonarr, Prowlarr and qBittorrent have authentication
 disabled — nothing in this stack is port-forwarded, and remote access is
@@ -195,6 +199,11 @@ DEST=/volume2/docker/mediastack
 cat docker-compose.yml | ssh $NAS "cat > $DEST/docker-compose.yml"
 cat setup.sh | ssh $NAS "cat > $DEST/setup.sh && chmod +x $DEST/setup.sh"
 cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
+cat monitor/bot.py | ssh $NAS "cat > $DEST/monitor/bot.py"
+cat monitor/media.py | ssh $NAS "cat > $DEST/monitor/media.py"
+cat monitor/api.py | ssh $NAS "cat > $DEST/monitor/api.py"
+cat monitor/start.py | ssh $NAS "cat > $DEST/monitor/start.py"
+cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
 
 # Rebuild and re-run setup
 ssh $NAS "cd $DEST && /usr/local/bin/docker compose up -d --build"
@@ -211,7 +220,7 @@ echo "Deploying to NAS..."
 for f in docker-compose.yml setup.sh README.md .env.example boot-recover-mediastack.sh; do
     cat "$f" | ssh $NAS "cat > $DEST/$f"
 done
-for f in Dockerfile monitor.py bot.py; do
+for f in Dockerfile start.py monitor.py bot.py media.py api.py; do
     cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
 done
 ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
@@ -259,6 +268,7 @@ If you don't have Plex Pass and need free hardware transcoding, swap back to Jel
 | `TAILSCALE_HOST` | Tailnet name of the NAS; the bot uses it for the URLs it hands out | `synas.taileb2294.ts.net` |
 | `TELEGRAM_BOT_TOKEN` | From @BotFather | `123456:ABC-DEF` |
 | `TELEGRAM_CHAT_ID` | From @userinfobot | `123456789` |
+| `BOT_API_TOKEN` | Shared secret for the HTTP/MCP bot API (port 8787). Never commit. | Auto-generated by `setup.sh`, or `openssl rand -hex 32` |
 | `RADARR_API_KEY` | Auto-filled by setup.sh | Leave empty |
 | `LAN_SUBNET` | Your local network CIDR | `192.168.1.0/24` |
 
@@ -385,6 +395,115 @@ It also sends automatic notifications (no commands needed):
 - 🔴 Service down alert (after 30s of downtime)
 - ✅ Service recovered
 
+## AI assistant / Grok Bot
+
+A second request path for LLM assistants (Grok Bot, Cursor, etc.). It is an authenticated HTTP API on the **monitor** container that calls the **same** Radarr/Sonarr helpers as Telegram (`monitor/media.py`). Telegram commands and notifications are unchanged.
+
+There is no reverse proxy in this stack. Jellyfin already assumes the NAS is on **Tailscale** (see the watch-together spec). Treat the bot API the same way: LAN or tailnet only. **Do not port-forward 8787** on the router.
+
+### Reachability
+
+| Where the assistant runs | URL to use |
+|--------------------------|------------|
+| Same LAN as the NAS | `http://<nas-lan-ip>:8787` |
+| Device on the Tailscale tailnet (laptop with Tailscale, shared NAS) | `http://<nas-tailscale-ip>:8787` — example from this stack: `http://100.75.249.0:8787` |
+| Cloud-only Grok/Cursor (no tailnet) | Cannot reach private IPs. Run the assistant on a Tailscale-connected machine, or optionally `tailscale funnel 8787` on the NAS (HTTPS, still requires `BOT_API_TOKEN`). |
+
+### One-time NAS setup
+
+1. Copy the updated files (`docker-compose.yml`, `setup.sh`, `monitor/{Dockerfile,start.py,monitor.py,bot.py,media.py,api.py}`) and rebuild:
+   ```bash
+   docker compose up -d --build
+   PATH="/usr/local/bin:$PATH" bash setup.sh
+   ```
+   `setup.sh` generates `BOT_API_TOKEN` if missing and writes it to `.env`, then recreates **monitor** so the token is in the container env.
+2. Confirm:
+   ```bash
+   curl -s http://<nas-ip>:8787/health
+   # {"ok": true, "service": "mediastack-bot-api", "authConfigured": true}
+   ```
+3. Copy the token (it is only in `.env` on the NAS):
+   ```bash
+   grep ^BOT_API_TOKEN= /volume2/docker/mediastack/.env
+   ```
+4. If DSM's firewall is on, allow TCP **8787** from LAN/Tailscale, not from WAN.
+
+### Auth
+
+Every route except `GET /health` requires the token:
+
+```
+Authorization: Bearer <BOT_API_TOKEN>
+```
+
+`X-Api-Key: <BOT_API_TOKEN>` is also accepted. Wrong or missing token → `401`. If `BOT_API_TOKEN` is unset, the API still listens but every route except `/health` returns `503` (and `/health` reports `"authConfigured": false`); Telegram still works.
+
+### REST endpoints
+
+Search (movies, shows, or both). Candidates include `title`, `year`, `tmdbId` / `tvdbId`, `imdbId`, network, overview, poster, `inLibrary`, and season numbers for shows. Matching is by catalogue title only — leave out channel names ("bbc", "netflix") — and `q` also accepts exact id lookups: `imdb:tt…`, `tvdb:…` (shows), `tmdb:…` (movies):
+
+```bash
+curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
+  "http://<nas-ip>:8787/api/v1/search?q=Interstellar&type=movie"
+```
+
+Request a movie by TMDB id (starts the Radarr search → qBittorrent download):
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $BOT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"movie","tmdbId":157336}' \
+  http://<nas-ip>:8787/api/v1/request
+```
+
+Request a show. Omit `seasons` to add it without downloading; then pass season numbers or `"all"`:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $BOT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"show","tvdbId":81189,"seasons":[1]}' \
+  http://<nas-ip>:8787/api/v1/request
+```
+
+Status of a title, or all active downloads if no id is given:
+
+```bash
+curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
+  "http://<nas-ip>:8787/api/v1/status?type=movie&tmdbId=157336"
+
+curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
+  http://<nas-ip>:8787/api/v1/downloads
+```
+
+### MCP tools (same port)
+
+`POST /mcp` is a small JSON-RPC MCP server (`initialize`, `tools/list`, `tools/call`, `ping`) with the same Bearer auth. Tools:
+
+| Tool | What it does |
+|------|----------------|
+| `search_media` | `query`, optional `type` (`movie` / `show` / `all`), optional `limit` |
+| `request_media` | `type` + `tmdbId` (movie) or `tvdbId` (show); optional `seasons` |
+| `get_request_status` | `type` + id, or no args for active downloads |
+
+Example tool call:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $BOT_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_media","arguments":{"query":"The Bear","type":"show"}}}' \
+  http://<nas-ip>:8787/mcp
+```
+
+Wire Grok Bot / Cursor to `http://<nas-ip>:8787/mcp` with the Bearer token, or have the agent call the REST URLs above.
+
+Typical assistant flow: **search** → pick the right `tmdbId`/`tvdbId` (year, overview) → **request** → **status**. Telegram notifications still fire when the torrent starts / is ready to stream / completes.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s monitor -v
+```
+
 ## Troubleshooting
 
 ### Synology-Specific Issues
@@ -399,6 +518,9 @@ It also sends automatic notifications (no commands needed):
 | False "service down" alerts from monitor | Health check getting HTTP 403 from qBittorrent CSRF protection | Fixed in monitor.py — any HTTP response (including 403) = service is up |
 | qBittorrent gone after NAS reboot | Docker restart policy ignores `depends_on`; qbittorrent starts before gluetun is healthy and dies | Handled by `mediastack-boot.service` (installed by setup.sh) — re-runs `compose up -d` at boot |
 | Telegram commands randomly ignored / adds don't download | A second bot process polling the same token (409 `Conflict` in logs) steals updates | Only monitor may use the token — `docker rm -f` any other bot container (e.g. old searcharr) |
+| Bot API returns 503 | `BOT_API_TOKEN` not in the monitor container env | Add it to `.env` (or re-run `setup.sh`) then `docker compose up -d --force-recreate monitor` |
+| Bot API returns 401 | Missing/wrong `Authorization: Bearer` header | Use the value of `BOT_API_TOKEN` from `.env`; never commit it |
+| Cloud Grok cannot reach `:8787` | NAS is LAN/Tailscale only; no public reverse proxy | Call the API from a Tailscale-connected client, or optional `tailscale funnel 8787` |
 
 ### General Issues
 
@@ -409,6 +531,7 @@ It also sends automatic notifications (no commands needed):
 | Plex not showing movie | Trigger library scan: Settings → Manage → Libraries → Scan Library Files. File may still be downloading. |
 | Permissions errors | PUID/PGID must match across all containers. On Synology, typically `1026:100`. |
 | Telegram bot not responding | Check `docker compose logs monitor` — look for 409 `Conflict` (second poller on the token) or stale API key, fix with `--force-recreate` |
+| Bot API not listening | `docker compose logs monitor` should show `Bot API listening on 0.0.0.0:8787`. Rebuild monitor after pulling `api.py` / `media.py`. |
 
 ## Common Commands
 
@@ -449,8 +572,10 @@ When helping deploy or debug this stack:
 
 7. **Volume paths**: The compose file has dual paths (local `./` and Synology `/volume*/`). Use `sed` to switch: comment out `./` lines, uncomment `/volume*/` lines, replacing `volume1` with the correct volume number.
 
-8. **One bot per token**: Telegram allows a single `getUpdates` poller per bot token. Monitor owns the token; never run a second bot container (searcharr was retired for this). Symptom of a duplicate: 409 `Conflict` in logs, commands randomly ignored, shows added but never searched.
+8. **One bot per token**: Telegram allows a single `getUpdates` poller per bot token. Monitor owns the token; never run a second bot container (searcharr was retired for this). Symptom of a duplicate: 409 `Conflict` in logs, commands randomly ignored, shows added but never searched. The HTTP/MCP API on :8787 is a separate process in the same monitor container — it does not poll Telegram.
 
 9. **Health check false positives**: qBittorrent returns HTTP 403 for unauthenticated API requests due to CSRF protection. The monitor treats any HTTP response (including 403) as "service is up" — only connection failures trigger alerts.
 
-10. **Deploy flow**: `copy files → docker compose up -d --build → setup.sh`. The setup script is idempotent and skips already-configured services.
+10. **Deploy flow**: `copy files → docker compose up -d --build → setup.sh`. The setup script is idempotent and skips already-configured services. Copy `monitor/media.py`, `monitor/api.py` and `monitor/start.py` as well as `bot.py`.
+
+11. **Bot API**: Authenticated HTTP on port 8787 (`BOT_API_TOKEN`). Same Radarr/Sonarr add path as Telegram. LAN or Tailscale only; do not WAN-forward the port.

@@ -1,6 +1,6 @@
 # =============================================================================
 # Synology DS220+ Media Stack
-# Radarr + Sonarr + qBittorrent (VPN) + Prowlarr + Plex + Jellyfin (SyncPlay) + Monitor (Telegram bot)
+# Radarr + Sonarr + qBittorrent (VPN) + Prowlarr + Plex + Jellyfin (SyncPlay) + Monitor (Telegram + bot API)
 #
 # Usage:
 #   Local testing:  docker compose up -d        (uses ./config/* paths)
@@ -349,8 +349,9 @@ services:
   # ===========================================================================
 
   # ===========================================================================
-  # MONITOR — Telegram bot: add movies/shows + download notifications
+  # MONITOR — Telegram bot + authenticated HTTP/MCP API for Grok/LLM assistants
   # /movie /show /season /downloads; alerts at 0%, 5%, 100%, 10-min stall
+  # Bot API: http://<host>:8787  (Bearer BOT_API_TOKEN; LAN/Tailscale only)
   # ===========================================================================
   monitor:
     build: ./monitor
@@ -378,8 +379,13 @@ services:
       - TAILSCALE_HOST=${TAILSCALE_HOST:-synas.taileb2294.ts.net}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - BOT_API_TOKEN=${BOT_API_TOKEN:-}
+      - BOT_API_PORT=8787
       - POLL_INTERVAL=15
       - TZ=${TZ}
+    ports:
+      # Authenticated bot API (REST + MCP). Do not port-forward this publicly.
+      - "8787:8787"
     networks:
       - mediastack
     # No watchtower scope label: monitor is a locally-built image, so

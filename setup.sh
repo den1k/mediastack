@@ -196,6 +196,21 @@ for KV in "RADARR_API_KEY=$RADARR_KEY" "SONARR_API_KEY=$SONARR_KEY"; do
 done
 log "Updated .env with API keys"
 
+# Bot API token for the authenticated HTTP/MCP interface (Grok / LLM assistants)
+if [ -z "${BOT_API_TOKEN:-}" ]; then
+    BOT_API_TOKEN=$(openssl rand -hex 32 2>/dev/null || python3 -c "import secrets; print(secrets.token_hex(32))")
+    if grep -q "^BOT_API_TOKEN=" "$SCRIPT_DIR/.env" 2>/dev/null; then
+        sed -i.bak "s/^BOT_API_TOKEN=.*/BOT_API_TOKEN=$BOT_API_TOKEN/" "$SCRIPT_DIR/.env"
+        rm -f "$SCRIPT_DIR/.env.bak"
+    else
+        echo "BOT_API_TOKEN=$BOT_API_TOKEN" >> "$SCRIPT_DIR/.env"
+    fi
+    export BOT_API_TOKEN
+    log "Generated BOT_API_TOKEN and saved to .env (bot API on port 8787)"
+else
+    log "BOT_API_TOKEN already set"
+fi
+
 # Detect and save local IP for service URLs in notifications
 DETECTED_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
 if grep -q "^LOCAL_IP=" "$SCRIPT_DIR/.env" 2>/dev/null; then
@@ -899,7 +914,7 @@ for _try in $(seq 1 12); do
 done
 
 if [ "$MONITOR_STATUS" = "running" ]; then
-    log "Monitor bot running (/movie /show /season /downloads + notifications)"
+    log "Monitor bot running (/movie /show /season /downloads + HTTP API :8787 + notifications)"
 else
     warn "Monitor may still be starting"
 fi
@@ -1068,6 +1083,7 @@ echo "    Prowlarr:     http://localhost:9696"
 echo "    Plex:         http://localhost:32400/web"
 echo "    Jellyfin:     http://localhost:8096 (watch-together / SyncPlay)"
 echo "    Monitor:      Telegram bot (/movie /show /season /downloads) + notifications"
+echo "    Bot API:      http://localhost:8787  (auth: BOT_API_TOKEN in .env)"
 echo ""
 echo "  API Keys:"
 echo "    Radarr:   $RADARR_KEY"
