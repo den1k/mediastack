@@ -176,11 +176,12 @@ class SearchAndAddTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertTrue(out["alreadyExists"])
 
+    @patch("media.wait_for_series_refresh", return_value=True)
     @patch("media.monitor_season", return_value=True)
     @patch("media.sonarr_get")
     @patch("media.add_show")
     @patch("media.lookup_shows", return_value=[BREAKING_BAD])
-    def test_request_show_monitors_requested_seasons(self, _search, add_show, sonarr_get, monitor_season):
+    def test_request_show_monitors_requested_seasons(self, _search, add_show, sonarr_get, monitor_season, wait):
         added = {"id": 42, **BREAKING_BAD}
         add_show.return_value = (added, "added")
         sonarr_get.return_value = added
@@ -190,6 +191,7 @@ class SearchAndAddTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["seasonsRequested"], [1])
         monitor_season.assert_called_once_with(42, 1)
+        wait.assert_called_once_with(42)
         self.assertIn("Searching seasons: 1", out["message"])
 
     @patch("media.monitor_season")
@@ -304,6 +306,33 @@ class SearchAndAddTests(unittest.TestCase):
         ]}
         out = media.summarize_show(lookup)
         self.assertEqual(out["seasons"], [{"number": 1}, {"number": 2}])
+
+
+    @patch("media.time.sleep")
+    @patch("media.sonarr_get")
+    def test_wait_for_series_refresh_waits_until_done(self, sonarr_get, sleep):
+        running = [{"name": "RefreshSeries", "status": "started", "body": {"seriesIds": [42]}}]
+        done = [{"name": "RefreshSeries", "status": "completed", "body": {"seriesIds": [42]}}]
+        other = [{"name": "RefreshSeries", "status": "started", "body": {"seriesIds": [7]}}]
+        sonarr_get.side_effect = [[], other + running, other + done]
+        self.assertTrue(media.wait_for_series_refresh(42, timeout=60, poll=0))
+        self.assertEqual(sonarr_get.call_count, 3)
+
+    @patch("media.sonarr_get", return_value=[])
+    def test_wait_for_series_refresh_times_out(self, _get):
+        self.assertFalse(media.wait_for_series_refresh(42, timeout=0, poll=0))
+
+    @patch("media.wait_for_series_refresh")
+    @patch("media.monitor_season", return_value=True)
+    @patch("media.sonarr_get")
+    @patch("media.add_show")
+    @patch("media.lookup_shows", return_value=[BREAKING_BAD])
+    def test_request_existing_show_does_not_wait(self, _search, add_show, sonarr_get, _mon, wait):
+        existing = {"id": 42, **BREAKING_BAD}
+        add_show.return_value = (existing, "already_exists")
+        sonarr_get.return_value = existing
+        media.request_show(81189, seasons=[1])
+        wait.assert_not_called()
 
 
 if __name__ == "__main__":

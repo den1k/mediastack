@@ -10,6 +10,7 @@ the same pipeline.
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,7 @@ ACTIVE_STATES = ("downloading", "stalledDL", "metaDL", "forcedDL", "queuedDL")
 HD1080_PROFILE_ID = 4
 
 _qb_cookie = None
+_qb_ready = False
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -156,6 +158,30 @@ def add_show(tvdb_id, lookup_result):
     return None, "Failed to add show"
 
 
+def wait_for_series_refresh(series_id, timeout=30, poll=1.0):
+    """Block until Sonarr's post-add RefreshSeries for this series finishes.
+
+    Adding a series queues a RefreshSeries that applies addOptions
+    {"monitor": "none"} asynchronously. Monitoring seasons before it finishes
+    gets silently reverted, so the season search finds nothing to grab.
+    Returns True once it has finished, False on timeout.
+    """
+    deadline = time.time() + timeout
+    while True:
+        refreshes = [
+            c for c in (sonarr_get("command") or [])
+            if c.get("name") == "RefreshSeries"
+            and (series_id in ((c.get("body") or {}).get("seriesIds") or [])
+                 or (c.get("body") or {}).get("seriesId") == series_id)
+        ]
+        if refreshes and all(c.get("status") not in ("queued", "started") for c in refreshes):
+            return True
+        if time.time() >= deadline:
+            log.warning(f"RefreshSeries for series {series_id} not finished after {timeout}s")
+            return False
+        time.sleep(poll)
+
+
 def monitor_season(series_id, season_number):
     """Set a season to monitored and trigger a search."""
     series = sonarr_get(f"series/{series_id}")
@@ -251,33 +277,52 @@ def add_movie(tmdb_id, title, year):
 
 # ── qBittorrent ──────────────────────────────────────────────────────────────
 
+def _qb_request(path):
+    """GET a qBittorrent API path, attaching the session cookie if we hold one."""
+    req = urllib.request.Request(f"{QB_URL}/api/v2/{path}")
+    if _qb_cookie:
+        req.add_header("Cookie", _qb_cookie)
+    return urllib.request.urlopen(req, timeout=10)
+
+
 def qb_login():
-    global _qb_cookie
+    """Connect to qBittorrent, with or without a session.
+
+    qBittorrent bypasses auth for our subnets (see README → Authentication), and
+    a bypassed login returns no Set-Cookie — there is no session to hold. So the
+    cookie is optional: what settles it is whether a real API call answers.
+    """
+    global _qb_cookie, _qb_ready
+    _qb_cookie = None
     data = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
     req = urllib.request.Request(f"{QB_URL}/api/v2/auth/login", data=data)
     try:
         resp = urllib.request.urlopen(req, timeout=10)
+        resp.read()
         for cookie in resp.headers.get_all("Set-Cookie") or []:
             if "SID=" in cookie:
                 _qb_cookie = cookie.split(";")[0]
-                return True
+                break
     except Exception as e:
         log.error(f"qBittorrent login failed: {e}")
-    return False
+    try:
+        _qb_ready = bool(_qb_request("app/version").read())
+    except Exception as e:
+        log.error(f"qBittorrent not reachable: {e}")
+        _qb_ready = False
+    return _qb_ready
 
 
 def qb_torrents():
-    global _qb_cookie
-    if not _qb_cookie:
+    global _qb_cookie, _qb_ready
+    if not _qb_ready:
         if not qb_login():
             return []
-    req = urllib.request.Request(f"{QB_URL}/api/v2/torrents/info")
-    req.add_header("Cookie", _qb_cookie)
     try:
-        resp = urllib.request.urlopen(req, timeout=10)
-        return json.loads(resp.read())
+        return json.loads(_qb_request("torrents/info").read())
     except Exception:
         _qb_cookie = None
+        _qb_ready = False
         return []
 
 
@@ -456,6 +501,8 @@ def request_show(tvdb_id, seasons=None):
 
     monitored = []
     if season_nums:
+        if status == "added":
+            wait_for_series_refresh(series_id)
         for num in season_nums:
             if monitor_season(series_id, num):
                 monitored.append(num)
@@ -646,7 +693,8 @@ def get_show_status(tvdb_id):
         message = f"{title} requested seasons are on disk."
     elif queue_hits:
         state = "downloading"
-        message = f"{title} has {len(queue_hits)} item(s) downloading."
+        n = len({r.get("downloadId") or id(r) for r in queue_hits})
+        message = f"{title} has {n} download(s) in progress."
     else:
         state = "searching"
         message = (
