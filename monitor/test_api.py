@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the authenticated bot HTTP/MCP API."""
 
+import http.client
 import json
 import threading
 import unittest
@@ -170,6 +171,17 @@ class ApiDispatchTests(unittest.TestCase):
         self.assertEqual(s3, 429)
         self.assertFalse(body["ok"])
 
+    def test_rate_limit_applies_to_bad_tokens(self):
+        original = api.RATE_LIMIT
+        api.RATE_LIMIT = 2
+        bad = {"Authorization": "Bearer wrong"}
+        try:
+            codes = [api.dispatch("GET", "/api/v1/search", "q=a", None, bad, "8.8.8.8")[0]
+                     for _ in range(3)]
+        finally:
+            api.RATE_LIMIT = original
+        self.assertEqual(codes, [401, 401, 429])
+
 
 class TokenHelperTests(unittest.TestCase):
     def test_empty_provided_never_matches(self):
@@ -193,6 +205,44 @@ class HttpServerTests(unittest.TestCase):
         api.BOT_API_TOKEN = ""
         api._rate.clear()
 
+    def _conn(self):
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+
+    def test_serve_does_not_change_module_port(self):
+        self.assertNotEqual(api.BOT_API_PORT, 0)
+
+    def test_head_health_has_no_body_and_keepalive_works(self):
+        c = self._conn()
+        c.request("HEAD", "/health")
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.read(), b"")
+        c.request("GET", "/health")
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertTrue(json.loads(r.read())["ok"])
+        c.close()
+
+    def test_bad_content_length_is_400(self):
+        c = self._conn()
+        c.putrequest("POST", "/api/v1/request")
+        c.putheader("Content-Length", "abc")
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual(r.status, 400)
+        self.assertIn("Content-Length", json.loads(r.read())["error"])
+        c.close()
+
+    def test_too_large_body_closes_connection(self):
+        c = self._conn()
+        c.request("POST", "/api/v1/request", body=b"x" * (api.MAX_BODY + 1),
+                  headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        self.assertEqual(r.status, 413)
+        self.assertEqual(r.getheader("Connection"), "close")
+        r.read()
+        c.close()
+
     def _url(self, path):
         return f"http://127.0.0.1:{self.port}{path}"
 
@@ -215,6 +265,26 @@ class HttpServerTests(unittest.TestCase):
         with patch("media.list_downloads", return_value={"ok": True, "count": 0, "downloads": []}):
             body = json.loads(urlopen(req, timeout=2).read())
         self.assertEqual(body["count"], 0)
+
+
+
+class StartTests(unittest.TestCase):
+    def test_exits_when_any_child_exits(self):
+        import os
+        import sys
+        import tempfile
+        import time
+        import start
+
+        d = tempfile.mkdtemp()
+        quick = os.path.join(d, "quick.py")
+        slow = os.path.join(d, "slow.py")
+        open(quick, "w").write("raise SystemExit(3)\n")
+        open(slow, "w").write("import time\ntime.sleep(60)\n")
+        t0 = time.time()
+        rc = start.main(scripts=(slow, quick), poll=0.1)
+        self.assertEqual(rc, 1)
+        self.assertLess(time.time() - t0, 10)
 
 
 if __name__ == "__main__":

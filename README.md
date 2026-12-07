@@ -128,7 +128,7 @@ DEST=/volume2/docker/mediastack
 for f in .env.example docker-compose.yml setup.sh README.md boot-recover-mediastack.sh; do
     cat $f | ssh $NAS "cat > $DEST/$f"
 done
-for f in Dockerfile monitor.py bot.py media.py api.py; do
+for f in Dockerfile start.py monitor.py bot.py media.py api.py; do
     cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
 done
 ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
@@ -196,6 +196,7 @@ cat monitor/monitor.py | ssh $NAS "cat > $DEST/monitor/monitor.py"
 cat monitor/bot.py | ssh $NAS "cat > $DEST/monitor/bot.py"
 cat monitor/media.py | ssh $NAS "cat > $DEST/monitor/media.py"
 cat monitor/api.py | ssh $NAS "cat > $DEST/monitor/api.py"
+cat monitor/start.py | ssh $NAS "cat > $DEST/monitor/start.py"
 cat monitor/Dockerfile | ssh $NAS "cat > $DEST/monitor/Dockerfile"
 
 # Rebuild and re-run setup
@@ -213,7 +214,7 @@ echo "Deploying to NAS..."
 for f in docker-compose.yml setup.sh README.md .env.example boot-recover-mediastack.sh; do
     cat "$f" | ssh $NAS "cat > $DEST/$f"
 done
-for f in Dockerfile monitor.py bot.py media.py api.py; do
+for f in Dockerfile start.py monitor.py bot.py media.py api.py; do
     cat monitor/$f | ssh $NAS "cat > $DEST/monitor/$f"
 done
 ssh $NAS "chmod +x $DEST/setup.sh $DEST/boot-recover-mediastack.sh"
@@ -318,7 +319,7 @@ There is no reverse proxy in this stack. Jellyfin already assumes the NAS is on 
 
 ### One-time NAS setup
 
-1. Copy the updated files (`docker-compose.yml`, `setup.sh`, `monitor/{Dockerfile,monitor.py,bot.py,media.py,api.py}`) and rebuild:
+1. Copy the updated files (`docker-compose.yml`, `setup.sh`, `monitor/{Dockerfile,start.py,monitor.py,bot.py,media.py,api.py}`) and rebuild:
    ```bash
    docker compose up -d --build
    PATH="/usr/local/bin:$PATH" bash setup.sh
@@ -343,11 +344,11 @@ Every route except `GET /health` requires the token:
 Authorization: Bearer <BOT_API_TOKEN>
 ```
 
-`X-Api-Key: <BOT_API_TOKEN>` is also accepted. Wrong or missing token → `401`. If `BOT_API_TOKEN` is unset, the API process stays up but does not serve requests (`503`); Telegram still works.
+`X-Api-Key: <BOT_API_TOKEN>` is also accepted. Wrong or missing token → `401`. If `BOT_API_TOKEN` is unset, the API still listens but every route except `/health` returns `503` (and `/health` reports `"authConfigured": false`); Telegram still works.
 
 ### REST endpoints
 
-Search (movies, shows, or both). Candidates include `title`, `year`, `tmdbId` / `tvdbId`, overview, poster, `inLibrary`:
+Search (movies, shows, or both). Candidates include `title`, `year`, `tmdbId` / `tvdbId`, `imdbId`, network, overview, poster, `inLibrary`, and season numbers for shows. Matching is by catalogue title only — leave out channel names ("bbc", "netflix") — and `q` also accepts exact id lookups: `imdb:tt…`, `tvdb:…` (shows), `tmdb:…` (movies):
 
 ```bash
 curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
@@ -483,6 +484,6 @@ When helping deploy or debug this stack:
 
 9. **Health check false positives**: qBittorrent returns HTTP 403 for unauthenticated API requests due to CSRF protection. The monitor treats any HTTP response (including 403) as "service is up" — only connection failures trigger alerts.
 
-10. **Deploy flow**: `copy files → docker compose up -d --build → setup.sh`. The setup script is idempotent and skips already-configured services. Copy `monitor/media.py` and `monitor/api.py` as well as `bot.py`.
+10. **Deploy flow**: `copy files → docker compose up -d --build → setup.sh`. The setup script is idempotent and skips already-configured services. Copy `monitor/media.py`, `monitor/api.py` and `monitor/start.py` as well as `bot.py`.
 
 11. **Bot API**: Authenticated HTTP on port 8787 (`BOT_API_TOKEN`). Same Radarr/Sonarr add path as Telegram. LAN or Tailscale only; do not WAN-forward the port.

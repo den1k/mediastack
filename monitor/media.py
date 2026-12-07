@@ -117,9 +117,14 @@ def sonarr_put(endpoint, data):
                        headers={"X-Api-Key": SONARR_KEY}, method="PUT")
 
 
-def search_shows(query):
+def lookup_shows(query):
+    """Sonarr lookup; None if Sonarr is unreachable or rejects the request."""
     encoded = urllib.parse.quote(query)
-    return sonarr_get(f"series/lookup?term={encoded}") or []
+    return sonarr_get(f"series/lookup?term={encoded}")
+
+
+def search_shows(query):
+    return lookup_shows(query) or []
 
 
 def add_show(tvdb_id, lookup_result):
@@ -183,7 +188,7 @@ def get_season_info(series):
         if num == 0:
             continue
         monitored = s.get("monitored", False)
-        stats = s.get("statistics", {})
+        stats = s.get("statistics") or {}
         total_eps = stats.get("totalEpisodeCount", 0)
         have_eps = stats.get("episodeFileCount", 0)
         pct = stats.get("percentOfEpisodes", 0)
@@ -197,10 +202,15 @@ def get_season_info(series):
     return seasons
 
 
+def lookup_movies(query):
+    """Radarr lookup; None if Radarr is unreachable or rejects the request."""
+    encoded = urllib.parse.quote(query)
+    return radarr_get(f"movie/lookup?term={encoded}")
+
+
 def search_movies(query):
     """Search for movies via Radarr."""
-    encoded = urllib.parse.quote(query)
-    return radarr_get(f"movie/lookup?term={encoded}") or []
+    return lookup_movies(query) or []
 
 
 def add_movie(tmdb_id, title, year):
@@ -321,7 +331,10 @@ def summarize_show(s, in_library=None):
         "poster": get_poster_url(s) or None,
         "inLibrary": bool(in_library),
         "status": s.get("status"),
-        "seasons": get_season_info(s) if s.get("id") else None,
+        # Shows not yet in Sonarr: only season numbers are meaningful (lookup
+        # results carry placeholder monitored/episode values).
+        "seasons": get_season_info(s) if s.get("id")
+        else [{"number": x["number"]} for x in get_season_info(s)],
     }
 
 
@@ -340,15 +353,29 @@ def search_media(query, media_type="all", limit=8):
     limit = max(1, min(limit, 20))
 
     results = []
+    unavailable = []
     if media_type in ("movie", "all"):
-        known = library_movie_ids()
-        for m in search_movies(query)[:limit]:
-            results.append(summarize_movie(m, in_library=m.get("tmdbId") in known))
+        movies = lookup_movies(query)
+        if movies is None:
+            unavailable.append("Radarr")
+        else:
+            known = library_movie_ids()
+            for m in movies[:limit]:
+                results.append(summarize_movie(m, in_library=m.get("tmdbId") in known))
     if media_type in ("show", "all"):
-        known = library_show_ids()
-        for s in search_shows(query)[:limit]:
-            results.append(summarize_show(s, in_library=s.get("tvdbId") in known))
-    return {"ok": True, "query": query, "type": media_type, "results": results}
+        shows = lookup_shows(query)
+        if shows is None:
+            unavailable.append("Sonarr")
+        else:
+            known = library_show_ids()
+            for s in shows[:limit]:
+                results.append(summarize_show(s, in_library=s.get("tvdbId") in known))
+    if unavailable and not results:
+        return {"ok": False, "error": f"{' and '.join(unavailable)} unavailable; search failed"}
+    out = {"ok": True, "query": query, "type": media_type, "results": results}
+    if unavailable:
+        out["warning"] = f"{' and '.join(unavailable)} unavailable; results are incomplete"
+    return out
 
 
 def _normalize_seasons(seasons, available):
@@ -380,7 +407,9 @@ def request_movie(tmdb_id):
     except (TypeError, ValueError):
         return {"ok": False, "error": "tmdbId must be an integer"}
 
-    results = search_movies(f"tmdb:{tmdb_id}")
+    results = lookup_movies(f"tmdb:{tmdb_id}")
+    if results is None:
+        return {"ok": False, "error": "Radarr unavailable; could not look up movie"}
     if not results:
         return {"ok": False, "error": f"Movie not found for tmdbId {tmdb_id}"}
     movie = results[0]
@@ -405,7 +434,9 @@ def request_show(tvdb_id, seasons=None):
     except (TypeError, ValueError):
         return {"ok": False, "error": "tvdbId must be an integer"}
 
-    results = search_shows(f"tvdb:{tvdb_id}")
+    results = lookup_shows(f"tvdb:{tvdb_id}")
+    if results is None:
+        return {"ok": False, "error": "Sonarr unavailable; could not look up show"}
     if not results:
         return {"ok": False, "error": f"Show not found for tvdbId {tvdb_id}"}
     lookup = results[0]
@@ -501,22 +532,25 @@ def list_downloads():
 
 def _queue_records(kind):
     getter = radarr_get if kind == "movie" else sonarr_get
-    payload = getter("queue") or {}
+    # Default page size is 10; ask for enough to cover the whole queue.
+    payload = getter("queue?pageSize=1000") or {}
     if isinstance(payload, list):
         return payload
     return payload.get("records") or []
 
 
-def _match_torrents(title):
-    if not title:
+def _match_torrents(queue_records):
+    """Torrents belonging to the given Radarr/Sonarr queue records.
+
+    Matches on downloadId (the qBittorrent info-hash) rather than names,
+    which differ in punctuation and collide for short titles.
+    """
+    ids = {(r.get("downloadId") or "").lower() for r in queue_records}
+    ids.discard("")
+    if not ids:
         return []
-    needle = title.lower()
-    out = []
-    for t in qb_torrents():
-        name = (t.get("name") or "").lower()
-        if needle in name or name in needle:
-            out.append(_torrent_snapshot(t))
-    return out
+    return [_torrent_snapshot(t) for t in qb_torrents()
+            if (t.get("hash") or "").lower() in ids]
 
 
 def get_movie_status(tmdb_id):
@@ -540,12 +574,12 @@ def get_movie_status(tmdb_id):
         }
 
     title = movie.get("title", "Unknown")
-    queue_hit = None
-    for rec in _queue_records("movie"):
-        rec_movie = rec.get("movie") or {}
-        if rec_movie.get("tmdbId") == tmdb_id or rec.get("movieId") == movie.get("id"):
-            queue_hit = rec
-            break
+    queue_hits = [
+        rec for rec in _queue_records("movie")
+        if (rec.get("movie") or {}).get("tmdbId") == tmdb_id
+        or rec.get("movieId") == movie.get("id")
+    ]
+    queue_hit = queue_hits[0] if queue_hits else None
 
     if movie.get("hasFile"):
         state = "available"
@@ -570,7 +604,7 @@ def get_movie_status(tmdb_id):
         "hasFile": bool(movie.get("hasFile")),
         "monitored": bool(movie.get("monitored")),
         "message": message,
-        "downloads": _match_torrents(title),
+        "downloads": _match_torrents(queue_hits),
     }
 
 
@@ -596,20 +630,29 @@ def get_show_status(tvdb_id):
 
     title = series.get("title", "Unknown")
     seasons = get_season_info(series)
-    stats = series.get("statistics") or {}
     monitored_seasons = [s for s in seasons if s["monitored"]]
-    if stats.get("percentOfEpisodes", 0) >= 100 and monitored_seasons:
-        state = "available"
-        message = f"{title} requested seasons are on disk."
-    elif any(s["monitored"] and s["have_eps"] < s["total_eps"] for s in seasons):
-        state = "downloading"
-        message = f"{title} has monitored seasons still downloading."
-    elif monitored_seasons:
-        state = "searching"
-        message = f"{title} has monitored seasons; Sonarr is searching."
-    else:
+    incomplete = [s for s in monitored_seasons if s["have_eps"] < s["total_eps"]]
+    series_id = series.get("id")
+    queue_hits = [
+        rec for rec in _queue_records("show")
+        if rec.get("seriesId") == series_id
+        or (rec.get("series") or {}).get("tvdbId") == tvdb_id
+    ]
+    if not monitored_seasons:
         state = "idle"
         message = f"{title} is in the library with no seasons monitored."
+    elif not incomplete:
+        state = "available"
+        message = f"{title} requested seasons are on disk."
+    elif queue_hits:
+        state = "downloading"
+        message = f"{title} has {len(queue_hits)} item(s) downloading."
+    else:
+        state = "searching"
+        message = (
+            f"{title} has monitored seasons missing episodes; nothing is "
+            "downloading yet (Sonarr is searching, or episodes haven't aired)."
+        )
 
     return {
         "ok": True,
@@ -621,7 +664,7 @@ def get_show_status(tvdb_id):
         "state": state,
         "message": message,
         "seasons": seasons,
-        "downloads": _match_torrents(title),
+        "downloads": _match_torrents(queue_hits),
     }
 
 

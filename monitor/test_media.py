@@ -147,8 +147,8 @@ class SearchAndAddTests(unittest.TestCase):
 
     @patch("media.library_show_ids", return_value=set())
     @patch("media.library_movie_ids", return_value={157336})
-    @patch("media.search_shows", return_value=[])
-    @patch("media.search_movies", return_value=[INTERSTELLAR])
+    @patch("media.lookup_shows", return_value=[])
+    @patch("media.lookup_movies", return_value=[INTERSTELLAR])
     def test_search_media_marks_in_library(self, *_mocks):
         out = media.search_media("Interstellar", media_type="movie")
         self.assertTrue(out["ok"])
@@ -161,16 +161,16 @@ class SearchAndAddTests(unittest.TestCase):
         self.assertFalse(out["ok"])
 
     @patch("media.add_movie", return_value=(True, "Added and searching: Interstellar (2014)"))
-    @patch("media.search_movies", return_value=[INTERSTELLAR])
-    def test_request_movie(self, search_movies, add_movie):
+    @patch("media.lookup_movies", return_value=[INTERSTELLAR])
+    def test_request_movie(self, lookup_movies, add_movie):
         out = media.request_movie(157336)
         self.assertTrue(out["ok"])
         self.assertFalse(out["alreadyExists"])
-        search_movies.assert_called_once_with("tmdb:157336")
+        lookup_movies.assert_called_once_with("tmdb:157336")
         add_movie.assert_called_once_with(157336, "Interstellar", 2014)
 
     @patch("media.add_movie", return_value=(False, "Already in library: Interstellar"))
-    @patch("media.search_movies", return_value=[INTERSTELLAR])
+    @patch("media.lookup_movies", return_value=[INTERSTELLAR])
     def test_request_movie_already_exists_is_ok(self, *_mocks):
         out = media.request_movie(157336)
         self.assertTrue(out["ok"])
@@ -179,7 +179,7 @@ class SearchAndAddTests(unittest.TestCase):
     @patch("media.monitor_season", return_value=True)
     @patch("media.sonarr_get")
     @patch("media.add_show")
-    @patch("media.search_shows", return_value=[BREAKING_BAD])
+    @patch("media.lookup_shows", return_value=[BREAKING_BAD])
     def test_request_show_monitors_requested_seasons(self, _search, add_show, sonarr_get, monitor_season):
         added = {"id": 42, **BREAKING_BAD}
         add_show.return_value = (added, "added")
@@ -195,7 +195,7 @@ class SearchAndAddTests(unittest.TestCase):
     @patch("media.monitor_season")
     @patch("media.sonarr_get")
     @patch("media.add_show")
-    @patch("media.search_shows", return_value=[BREAKING_BAD])
+    @patch("media.lookup_shows", return_value=[BREAKING_BAD])
     def test_request_show_without_seasons_does_not_download(self, _search, add_show, sonarr_get, monitor_season):
         added = {"id": 42, **BREAKING_BAD}
         add_show.return_value = (added, "added")
@@ -233,6 +233,77 @@ class SearchAndAddTests(unittest.TestCase):
         radarr_get.return_value = [{**INTERSTELLAR, "hasFile": True, "monitored": True}]
         out = media.get_movie_status(157336)
         self.assertEqual(out["state"], "available")
+
+    @patch("media.lookup_movies", return_value=None)
+    def test_request_movie_radarr_down_is_not_not_found(self, _lookup):
+        out = media.request_movie(157336)
+        self.assertFalse(out["ok"])
+        self.assertIn("Radarr unavailable", out["error"])
+
+    @patch("media.lookup_shows", return_value=None)
+    def test_request_show_sonarr_down_is_not_not_found(self, _lookup):
+        out = media.request_show(81189)
+        self.assertFalse(out["ok"])
+        self.assertIn("Sonarr unavailable", out["error"])
+
+    @patch("media.lookup_shows", return_value=None)
+    @patch("media.lookup_movies", return_value=None)
+    def test_search_media_reports_outage(self, *_mocks):
+        out = media.search_media("Dune")
+        self.assertFalse(out["ok"])
+        self.assertIn("Radarr and Sonarr unavailable", out["error"])
+
+    @patch("media.qb_torrents")
+    def test_match_torrents_by_download_id(self, qb_torrents):
+        qb_torrents.return_value = [
+            {"name": "The.Bear.S01.1080p.WEB", "state": "downloading", "hash": "abc123"},
+            {"name": "", "state": "metaDL", "hash": "fff000"},
+            {"name": "Pickup.Artist.2020", "state": "downloading", "hash": "999999"},
+        ]
+        out = media._match_torrents([{"downloadId": "ABC123"}])
+        self.assertEqual([t["name"] for t in out], ["The.Bear.S01.1080p.WEB"])
+        self.assertEqual(media._match_torrents([]), [])
+        qb_torrents.reset_mock()
+        media._match_torrents([{"downloadId": None}])
+        qb_torrents.assert_not_called()
+
+    def _show(self, have):
+        return {
+            "id": 42, "title": "The Bear", "tvdbId": 403245, "year": 2022,
+            "seasons": [{"seasonNumber": 1, "monitored": True,
+                         "statistics": {"totalEpisodeCount": 8, "episodeFileCount": have}}],
+        }
+
+    @patch("media._match_torrents", return_value=[])
+    @patch("media._queue_records", return_value=[])
+    @patch("media.sonarr_get")
+    def test_show_status_searching_when_queue_empty(self, sonarr_get, *_mocks):
+        sonarr_get.return_value = [self._show(0)]
+        self.assertEqual(media.get_show_status(403245)["state"], "searching")
+
+    @patch("media._match_torrents", return_value=[])
+    @patch("media._queue_records", return_value=[{"seriesId": 42, "downloadId": "ABC"}])
+    @patch("media.sonarr_get")
+    def test_show_status_downloading_when_queued(self, sonarr_get, *_mocks):
+        sonarr_get.return_value = [self._show(3)]
+        self.assertEqual(media.get_show_status(403245)["state"], "downloading")
+
+    @patch("media._match_torrents", return_value=[])
+    @patch("media._queue_records", return_value=[])
+    @patch("media.sonarr_get")
+    def test_show_status_available_when_complete(self, sonarr_get, *_mocks):
+        sonarr_get.return_value = [self._show(8)]
+        self.assertEqual(media.get_show_status(403245)["state"], "available")
+
+
+    def test_summarize_show_lookup_includes_season_numbers(self):
+        lookup = {**BREAKING_BAD, "seasons": [
+            {"seasonNumber": 0, "monitored": False},
+            {"seasonNumber": 1, "monitored": False, "statistics": None},
+            {"seasonNumber": 2, "monitored": False},
+        ]}
+        out = media.summarize_show(lookup)
+        self.assertEqual(out["seasons"], [{"number": 1}, {"number": 2}])
 
 
 if __name__ == "__main__":

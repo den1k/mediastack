@@ -14,6 +14,7 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,21 +31,34 @@ RATE_LIMIT = 60  # requests per window per IP
 RATE_WINDOW = 60
 
 _rate = {}  # ip -> [timestamps]
+_rate_lock = threading.Lock()
 
 
 MCP_TOOLS = [
     {
         "name": "search_media",
         "description": (
-            "Search the media library indexers for movies and/or TV shows. "
-            "Returns candidates with title, year, tmdbId (movies) or tvdbId "
-            "(shows), overview, and whether the title is already in the library. "
-            "Pick the right candidate, then call request_media with its id."
+            "Look up movies (TMDB via Radarr) and/or TV shows (TVDB via Sonarr). "
+            "Matching is by catalogue title only: leave out channel/studio words "
+            "like BBC, Netflix or HBO, and genre words like documentary. Titles "
+            "often differ by region (BBC's international 'Ancient Earth' is "
+            "listed as 'Earth' (2023)), so if nothing fits, work out the "
+            "catalogue title from what you know and search again. Exact lookups "
+            "by id also work: 'imdb:tt0903747' (movies and shows), "
+            "'tvdb:81189' (shows), 'tmdb:157336' (movies). Returns candidates "
+            "with title, year, tmdbId/tvdbId, imdbId, network, overview, season "
+            "numbers (shows) and whether the title is already in the library. "
+            "Use year, network and overview to pick the right one; if two "
+            "candidates are plausible, ask the user. Then call request_media "
+            "with its id."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Title to search for"},
+                "query": {
+                    "type": "string",
+                    "description": "Catalogue title (no channel names), or imdb:/tvdb:/tmdb: id lookup",
+                },
                 "type": {
                     "type": "string",
                     "enum": ["movie", "show", "all"],
@@ -119,13 +133,14 @@ def extract_token(headers):
 
 def rate_limited(ip):
     now = time.time()
-    stamps = [t for t in _rate.get(ip, []) if now - t < RATE_WINDOW]
-    if len(stamps) >= RATE_LIMIT:
+    with _rate_lock:
+        stamps = [t for t in _rate.get(ip, []) if now - t < RATE_WINDOW]
+        if len(stamps) >= RATE_LIMIT:
+            _rate[ip] = stamps
+            return True
+        stamps.append(now)
         _rate[ip] = stamps
-        return True
-    stamps.append(now)
-    _rate[ip] = stamps
-    return False
+        return False
 
 
 def health_payload():
@@ -256,11 +271,12 @@ def dispatch(method, path, query, body, headers, client_ip):
     if not token_configured():
         return 503, {"ok": False, "error": "BOT_API_TOKEN is not set; API disabled"}
 
-    if not token_matches(extract_token(headers)):
-        return 401, {"ok": False, "error": "Unauthorized"}
-
+    # Count every request (including bad tokens) so guessing is throttled too.
     if rate_limited(client_ip or "unknown"):
         return 429, {"ok": False, "error": "Rate limit exceeded"}
+
+    if not token_matches(extract_token(headers)):
+        return 401, {"ok": False, "error": "Unauthorized"}
 
     if path in ("/mcp", "/api/v1/mcp"):
         if method != "POST":
@@ -301,10 +317,16 @@ class Handler(BaseHTTPRequestHandler):
         log.info("%s - " + fmt, self.address_string(), *args)
 
     def _read_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return "_bad_length"
         if length <= 0:
             return None
         if length > MAX_BODY:
+            # Body is left unread; don't let it be parsed as the next request.
+            self.close_connection = True
             return "_too_large"
         raw = self.rfile.read(length)
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -315,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
                 return "_invalid_json"
         return None
 
-    def _send(self, status, payload):
+    def _send(self, status, payload, head=False):
         if payload is None:
             body = b""
         else:
@@ -325,13 +347,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
-        if body:
+        if body and not head:
             self.wfile.write(body)
 
     def _handle(self, method):
         parsed = urllib.parse.urlparse(self.path)
         body = self._read_body()
+        if body == "_bad_length":
+            self._send(400, {"ok": False, "error": "Invalid Content-Length"})
+            return
         if body == "_too_large":
             self._send(413, {"ok": False, "error": "Request body too large"})
             return
@@ -356,26 +383,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         parsed = urllib.parse.urlparse(self.path)
         if (parsed.path.rstrip("/") or "/") == "/health":
-            self._send(200, health_payload())
+            self._send(200, health_payload(), head=True)
         else:
-            self._send(405, {"ok": False, "error": "Method not allowed"})
+            self._send(405, {"ok": False, "error": "Method not allowed"}, head=True)
 
 
 def serve(token=None, port=None):
-    global BOT_API_TOKEN, BOT_API_PORT
+    global BOT_API_TOKEN
     if token is not None:
         BOT_API_TOKEN = token
-    if port is not None:
-        BOT_API_PORT = port
-    httpd = ThreadingHTTPServer(("0.0.0.0", BOT_API_PORT), Handler)
+    httpd = ThreadingHTTPServer(("0.0.0.0", BOT_API_PORT if port is None else port), Handler)
     return httpd
 
 
 def main():
     if not token_configured():
-        log.error("BOT_API_TOKEN not set — bot API disabled. Telegram bot is unaffected.")
-        while True:
-            time.sleep(3600)
+        # Still listen: /health reports authConfigured:false, everything else 503s.
+        log.error("BOT_API_TOKEN not set — bot API returns 503. Telegram bot is unaffected.")
 
     httpd = serve()
     log.info(f"Bot API listening on 0.0.0.0:{BOT_API_PORT} (REST /api/v1/* and MCP POST /mcp)")
