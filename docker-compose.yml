@@ -522,6 +522,30 @@ services:
       - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
 
+  # Public (Tailscale Funnel) entry point for the bot API, so cloud assistants
+  # like Grok can reach it. Its own node, and it proxies ONLY to monitor:8787 —
+  # every other service stays tailnet-only. The API's Bearer token is the only
+  # thing protecting it. Funnel must be allowed for this node in the tailnet
+  # policy (nodeAttrs "funnel"). URL: https://mediabot.<tailnet>.ts.net
+  ts-mediabot:
+    image: tailscale/tailscale:latest
+    container_name: ts-mediabot
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=mediabot
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/mediabot.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/mediabot:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
   # ===========================================================================
   # WATCHTOWER — Auto-update containers weekly
   # Pulls new images and recreates containers on Sunday at 4 AM

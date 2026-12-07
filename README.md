@@ -520,7 +520,7 @@ python3 -m unittest discover -s monitor -v
 | Telegram commands randomly ignored / adds don't download | A second bot process polling the same token (409 `Conflict` in logs) steals updates | Only monitor may use the token — `docker rm -f` any other bot container (e.g. old searcharr) |
 | Bot API returns 503 | `BOT_API_TOKEN` not in the monitor container env | Add it to `.env` (or re-run `setup.sh`) then `docker compose up -d --force-recreate monitor` |
 | Bot API returns 401 | Missing/wrong `Authorization: Bearer` header | Use the value of `BOT_API_TOKEN` from `.env`; never commit it |
-| Cloud Grok cannot reach `:8787` | NAS is LAN/Tailscale only; no public reverse proxy | Call the API from a Tailscale-connected client, or optional `tailscale funnel 8787` |
+| Cloud Grok cannot reach the API | Cloud assistants aren't on the tailnet | Use the public Funnel URL `https://mediabot.<tailnet>.ts.net` (the `ts-mediabot` sidecar proxies only to monitor:8787; Bearer token required). If the node won't register, `TS_AUTHKEY` in `.env` is expired/revoked — generate a new one |
 
 ### General Issues
 
