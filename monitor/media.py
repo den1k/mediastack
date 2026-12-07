@@ -7,9 +7,13 @@ Keep add/search behaviour identical to the Telegram flow so both paths drive
 the same pipeline.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +38,12 @@ _qb_ready = False
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
+def _redact(url):
+    """Mask secrets that live in URLs (Telegram bot token, Plex token) before logging."""
+    url = re.sub(r"/bot[^/]+/", "/bot<redacted>/", url)
+    return re.sub(r"(X-Plex-Token=)[^&]+", r"\1<redacted>", url)
+
+
 def api_request(url, data=None, headers=None, method=None):
     """Generic HTTP request, returns parsed JSON or None."""
     if data is not None and isinstance(data, (dict, list)):
@@ -48,9 +58,9 @@ def api_request(url, data=None, headers=None, method=None):
         body = resp.read()
         return json.loads(body) if body else None
     except urllib.error.HTTPError as e:
-        log.error(f"HTTP {e.code} for {url}: {e.read().decode()[:200]}")
+        log.error(f"HTTP {e.code} for {_redact(url)}: {e.read().decode()[:200]}")
     except Exception as e:
-        log.error(f"Request failed {url}: {e}")
+        log.error(f"Request failed {_redact(url)}: {e}")
     return None
 
 
@@ -734,3 +744,172 @@ def get_request_status(media_type=None, tmdb_id=None, tvdb_id=None):
         "message": f"{downloads['count']} active download(s).",
         "downloads": downloads["downloads"],
     }
+
+
+# ── Deletion (preview, then confirm) ────────────────────────────────────────
+#
+# Every delete is two calls. Without a matching `confirm` code nothing is
+# touched: the call returns a preview (title, size, files, downloads to
+# cancel) and a code. The code is an HMAC over exactly what the preview
+# showed, so it stops working if the target or its state changes, and it is
+# keyed per process so codes can't be computed by a caller.
+
+_CONFIRM_KEY = secrets.token_bytes(32)
+
+
+def _confirm_code(*parts):
+    msg = "|".join(str(p) for p in parts).encode()
+    return hmac.new(_CONFIRM_KEY, msg, hashlib.sha256).hexdigest()[:12]
+
+
+def _delete(url, api_key, data=None):
+    """DELETE request; True on 2xx. (api_request can't tell an empty
+    success body from a failure.)"""
+    body = json.dumps(data).encode() if data is not None else None
+    headers = {"X-Api-Key": api_key}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method="DELETE")
+    try:
+        urllib.request.urlopen(req, timeout=30).read()
+        return True
+    except urllib.error.HTTPError as e:
+        log.error(f"HTTP {e.code} for DELETE {_redact(url)}: {e.read().decode()[:200]}")
+    except Exception as e:
+        log.error(f"DELETE failed {_redact(url)}: {e}")
+    return False
+
+
+def _downloads_to_cancel(records, season_nums=None):
+    """One queue record per torrent to cancel. With season_nums, a torrent is
+    only cancelled if every season it feeds is being deleted (a multi-season
+    pack keeps downloading for the seasons that stay)."""
+    by_download = {}
+    for r in records:
+        by_download.setdefault(r.get("downloadId") or f"rec-{r.get('id')}", []).append(r)
+    cancel = []
+    for recs in by_download.values():
+        if season_nums is not None:
+            seasons = {r.get("seasonNumber", (r.get("episode") or {}).get("seasonNumber")) for r in recs}
+            if not seasons <= set(season_nums):
+                continue
+        cancel.append(recs[0])
+    return cancel
+
+
+def _preview(message, code, **fields):
+    return {"ok": True, "preview": True, "deleted": False, "confirm": code,
+            "message": message + f" Nothing has been deleted. To delete, call again with confirm=\"{code}\".",
+            **fields}
+
+
+def delete_movie(tmdb_id, confirm=None):
+    try:
+        tmdb_id = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tmdbId must be an integer"}
+    movie = next((m for m in radarr_get("movie") or [] if m.get("tmdbId") == tmdb_id), None)
+    if not movie:
+        return {"ok": False, "error": f"No movie with tmdbId {tmdb_id} in the library"}
+
+    title = f"{movie.get('title', 'Unknown')} ({movie.get('year', '?')})"
+    size = movie.get("sizeOnDisk") or 0
+    queue = [r for r in _queue_records("movie") if r.get("movieId") == movie["id"]]
+    cancel = _downloads_to_cancel(queue)
+    code = _confirm_code("movie", tmdb_id, size, len(cancel))
+    fields = {"type": "movie", "title": movie.get("title"), "year": movie.get("year"),
+              "tmdbId": tmdb_id, "size": format_size(size), "downloadsToCancel": len(cancel)}
+    if confirm != code:
+        what = f"Will delete {title} from disk ({format_size(size)})"
+        if cancel:
+            what += f" and cancel {len(cancel)} download(s)"
+        return _preview(what + ".", code, **fields)
+
+    for r in cancel:
+        _delete(f"{RADARR_URL}/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=false", RADARR_KEY)
+    if not _delete(f"{RADARR_URL}/api/v3/movie/{movie['id']}?deleteFiles=true&addImportExclusion=false", RADARR_KEY):
+        return {"ok": False, "error": f"Radarr refused to delete {title}", **fields}
+    return {"ok": True, "preview": False, "deleted": True,
+            "message": f"Deleted {title} ({format_size(size)} freed).", **fields}
+
+
+def delete_show(tvdb_id, seasons=None, confirm=None):
+    try:
+        tvdb_id = int(tvdb_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "tvdbId must be an integer"}
+    series = next((s for s in sonarr_get("series") or [] if s.get("tvdbId") == tvdb_id), None)
+    if not series:
+        return {"ok": False, "error": f"No show with tvdbId {tvdb_id} in the library"}
+
+    series_id = series["id"]
+    title = f"{series.get('title', 'Unknown')} ({series.get('year', '?')})"
+    fields = {"type": "show", "title": series.get("title"), "year": series.get("year"), "tvdbId": tvdb_id}
+    queue = [r for r in _queue_records("show") if r.get("seriesId") == series_id]
+
+    if seasons is None:
+        size = (series.get("statistics") or {}).get("sizeOnDisk") or 0
+        cancel = _downloads_to_cancel(queue)
+        code = _confirm_code("show", tvdb_id, "all", size, len(cancel))
+        fields.update(seasons="all", size=format_size(size), downloadsToCancel=len(cancel))
+        if confirm != code:
+            what = f"Will delete all of {title} from disk ({format_size(size)}) and remove it from Sonarr"
+            if cancel:
+                what += f", cancelling {len(cancel)} download(s)"
+            return _preview(what + ".", code, **fields)
+        for r in cancel:
+            _delete(f"{SONARR_URL}/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=false", SONARR_KEY)
+        if not _delete(f"{SONARR_URL}/api/v3/series/{series_id}?deleteFiles=true&addImportListExclusion=false", SONARR_KEY):
+            return {"ok": False, "error": f"Sonarr refused to delete {title}", **fields}
+        return {"ok": True, "preview": False, "deleted": True,
+                "message": f"Deleted {title} ({format_size(size)} freed).", **fields}
+
+    nums, err = _normalize_seasons(seasons, get_season_info(series))
+    if err:
+        return {"ok": False, "error": err, **fields}
+    if not nums:
+        return {"ok": False, "error": "seasons must name at least one season (omit it to delete the whole show)", **fields}
+    nums = sorted(set(nums))
+    size = sum((s.get("statistics") or {}).get("sizeOnDisk") or 0
+               for s in series.get("seasons", []) if s.get("seasonNumber") in nums)
+    files = [f["id"] for f in sonarr_get(f"episodefile?seriesId={series_id}") or []
+             if f.get("seasonNumber") in nums]
+    cancel = _downloads_to_cancel(queue, season_nums=nums)
+    code = _confirm_code("show", tvdb_id, ",".join(map(str, nums)), size, len(files), len(cancel))
+    label = "season" + ("s " if len(nums) > 1 else " ") + ", ".join(map(str, nums))
+    fields.update(seasons=nums, size=format_size(size), files=len(files), downloadsToCancel=len(cancel))
+    if confirm != code:
+        what = (f"Will delete {label} of {title}: {len(files)} file(s), {format_size(size)}, "
+                f"and stop monitoring {'them' if len(nums) > 1 else 'it'} so it isn't re-downloaded")
+        if cancel:
+            what += f"; cancels {len(cancel)} download(s)"
+        return _preview(what + ".", code, **fields)
+
+    # Unmonitor first so Sonarr doesn't immediately grab the files again.
+    full = sonarr_get(f"series/{series_id}")
+    if not full:
+        return {"ok": False, "error": "Sonarr unavailable", **fields}
+    for s in full.get("seasons", []):
+        if s.get("seasonNumber") in nums:
+            s["monitored"] = False
+    sonarr_put(f"series/{series_id}", full)
+    for r in cancel:
+        _delete(f"{SONARR_URL}/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=false", SONARR_KEY)
+    if files and not _delete(f"{SONARR_URL}/api/v3/episodefile/bulk", SONARR_KEY,
+                             data={"episodeFileIds": files}):
+        return {"ok": False, "error": f"Sonarr refused to delete the files for {label} of {title}", **fields}
+    return {"ok": True, "preview": False, "deleted": True,
+            "message": f"Deleted {label} of {title} ({format_size(size)} freed).", **fields}
+
+
+def delete_media(media_type, tmdb_id=None, tvdb_id=None, seasons=None, confirm=None):
+    media_type = (media_type or "").lower()
+    if media_type == "movie":
+        if tmdb_id is None:
+            return {"ok": False, "error": "tmdbId is required for movies"}
+        return delete_movie(tmdb_id, confirm=confirm)
+    if media_type == "show":
+        if tvdb_id is None:
+            return {"ok": False, "error": "tvdbId is required for shows"}
+        return delete_show(tvdb_id, seasons=seasons, confirm=confirm)
+    return {"ok": False, "error": "type must be movie or show"}

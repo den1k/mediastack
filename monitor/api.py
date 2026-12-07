@@ -109,6 +109,38 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "delete_media",
+        "description": (
+            "Permanently delete a movie or show (or specific seasons) from the "
+            "library: files are removed from disk and Plex, and any download "
+            "in progress for it is cancelled. There is no undo; getting it "
+            "back means downloading again. Two steps: call WITHOUT confirm "
+            "first; nothing is deleted and you get a preview (title, size, "
+            "files) plus a confirm code. Show the preview to the user and "
+            "only call again with that confirm code after they explicitly "
+            "say yes. For shows, pass seasons to delete only those seasons "
+            "(they are also unmonitored so they don't re-download); omit "
+            "seasons to delete the whole show. Use get_request_status or "
+            "search_media first to get the right tmdbId/tvdbId."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["movie", "show"]},
+                "tmdbId": {"type": "integer", "description": "Movie TMDB id"},
+                "tvdbId": {"type": "integer", "description": "Show TVDB id"},
+                "seasons": {
+                    "description": "Shows only: list of season numbers to delete; omit for the whole show",
+                },
+                "confirm": {
+                    "type": "string",
+                    "description": "Code from the preview call. Only send after the user confirmed.",
+                },
+            },
+            "required": ["type"],
+        },
+    },
 ]
 
 
@@ -178,6 +210,22 @@ def handle_status(params):
     )
 
 
+def _delete_args(d):
+    return dict(
+        media_type=d.get("type"),
+        tmdb_id=d.get("tmdbId", d.get("tmdb_id")),
+        tvdb_id=d.get("tvdbId", d.get("tvdb_id")),
+        seasons=d.get("seasons"),
+        confirm=d.get("confirm"),
+    )
+
+
+def handle_delete(body):
+    if not isinstance(body, dict):
+        return {"ok": False, "error": "JSON object body required"}
+    return media.delete_media(**_delete_args(body))
+
+
 def handle_downloads(_params=None):
     return media.list_downloads()
 
@@ -203,6 +251,8 @@ def mcp_call_tool(name, arguments):
             tmdb_id=arguments.get("tmdbId", arguments.get("tmdb_id")),
             tvdb_id=arguments.get("tvdbId", arguments.get("tvdb_id")),
         )
+    if name == "delete_media":
+        return media.delete_media(**_delete_args(arguments))
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
@@ -293,6 +343,12 @@ def dispatch(method, path, query, body, headers, client_ip):
         if method != "POST":
             return 405, {"ok": False, "error": "POST required"}
         result = handle_request(body)
+        return (200 if result.get("ok") else 400), result
+
+    if path in ("/api/v1/delete", "/delete"):
+        if method != "POST":
+            return 405, {"ok": False, "error": "POST required"}
+        result = handle_delete(body)
         return (200 if result.get("ok") else 400), result
 
     if path in ("/api/v1/status", "/status"):

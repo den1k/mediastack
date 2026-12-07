@@ -475,6 +475,19 @@ curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
   http://<nas-ip>:8787/api/v1/downloads
 ```
 
+Delete a movie, a whole show, or specific seasons. Files are removed from disk (and Plex), in-progress downloads for it are cancelled, deleted seasons are unmonitored so they don't come back. **Two calls:** the first (no `confirm`) deletes nothing and returns a preview plus a `confirm` code; the second, with that code, deletes. The code only matches the exact preview — if the title's files or downloads change in between, preview again:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $BOT_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"show","tvdbId":436983,"seasons":[1]}' \
+  http://<nas-ip>:8787/api/v1/delete
+# → {"preview": true, "message": "Will delete season 1 of Earth (2023): 5 file(s), 8.2 GB, ...", "confirm": "74ad8977d1a4", ...}
+
+curl -s -X POST -H "Authorization: Bearer $BOT_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"show","tvdbId":436983,"seasons":[1],"confirm":"74ad8977d1a4"}' \
+  http://<nas-ip>:8787/api/v1/delete
+```
+
 ### MCP tools (same port)
 
 `POST /mcp` is a small JSON-RPC MCP server (`initialize`, `tools/list`, `tools/call`, `ping`) with the same Bearer auth. Tools:
@@ -484,6 +497,7 @@ curl -s -H "Authorization: Bearer $BOT_API_TOKEN" \
 | `search_media` | `query`, optional `type` (`movie` / `show` / `all`), optional `limit` |
 | `request_media` | `type` + `tmdbId` (movie) or `tvdbId` (show); optional `seasons` |
 | `get_request_status` | `type` + id, or no args for active downloads |
+| `delete_media` | `type` + id, optional `seasons` (shows); preview first, then again with the returned `confirm` code |
 
 Example tool call:
 

@@ -335,5 +335,165 @@ class SearchAndAddTests(unittest.TestCase):
         wait.assert_not_called()
 
 
+class DeleteTests(unittest.TestCase):
+    MOVIE = {"id": 7, "tmdbId": 157336, "title": "Interstellar", "year": 2014,
+             "hasFile": True, "sizeOnDisk": 2 * 1024 ** 3}
+    SERIES = {
+        "id": 42, "tvdbId": 81189, "title": "Breaking Bad", "year": 2008,
+        "statistics": {"sizeOnDisk": 30 * 1024 ** 3},
+        "seasons": [
+            {"seasonNumber": 1, "monitored": True, "statistics": {"sizeOnDisk": 10 * 1024 ** 3, "episodeFileCount": 7, "totalEpisodeCount": 7}},
+            {"seasonNumber": 2, "monitored": True, "statistics": {"sizeOnDisk": 20 * 1024 ** 3, "episodeFileCount": 13, "totalEpisodeCount": 13}},
+        ],
+    }
+
+    def _radarr(self, queue=()):
+        def get(endpoint):
+            if endpoint == "movie":
+                return [self.MOVIE]
+            if endpoint.startswith("queue"):
+                return {"records": list(queue)}
+            raise AssertionError(endpoint)
+        return get
+
+    @patch("media._delete")
+    @patch("media.radarr_get")
+    def test_movie_preview_deletes_nothing(self, radarr_get, delete):
+        radarr_get.side_effect = self._radarr()
+        out = media.delete_movie(157336)
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["preview"])
+        self.assertEqual(out["size"], "2.0 GB")
+        self.assertTrue(out["confirm"])
+        delete.assert_not_called()
+
+    @patch("media._delete")
+    @patch("media.radarr_get")
+    def test_movie_wrong_code_deletes_nothing(self, radarr_get, delete):
+        radarr_get.side_effect = self._radarr()
+        out = media.delete_movie(157336, confirm="nope")
+        self.assertTrue(out["preview"])
+        delete.assert_not_called()
+
+    @patch("media._delete", return_value=True)
+    @patch("media.radarr_get")
+    def test_movie_confirmed_cancels_download_and_deletes_files(self, radarr_get, delete):
+        queue = [{"id": 900, "movieId": 7, "downloadId": "ABC"}]
+        radarr_get.side_effect = self._radarr(queue)
+        code = media.delete_movie(157336)["confirm"]
+        out = media.delete_movie(157336, confirm=code)
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["deleted"])
+        urls = [c.args[0] for c in delete.call_args_list]
+        self.assertIn("queue/900?removeFromClient=true&blocklist=false", urls[0])
+        self.assertIn("movie/7?deleteFiles=true&addImportExclusion=false", urls[1])
+
+    @patch("media._delete")
+    @patch("media.radarr_get")
+    def test_code_is_invalid_once_state_changes(self, radarr_get, delete):
+        radarr_get.side_effect = self._radarr()
+        code = media.delete_movie(157336)["confirm"]
+        radarr_get.side_effect = self._radarr([{"id": 1, "movieId": 7, "downloadId": "X"}])
+        out = media.delete_movie(157336, confirm=code)
+        self.assertTrue(out["preview"])
+        delete.assert_not_called()
+
+    @patch("media.radarr_get", return_value=[])
+    def test_movie_not_in_library(self, _get):
+        out = media.delete_movie(157336)
+        self.assertFalse(out["ok"])
+
+    def _sonarr(self, queue=(), files=()):
+        def get(endpoint):
+            if endpoint == "series":
+                return [self.SERIES]
+            if endpoint == "series/42":
+                return {**self.SERIES, "seasons": [dict(x) for x in self.SERIES["seasons"]]}
+            if endpoint.startswith("queue"):
+                return {"records": list(queue)}
+            if endpoint.startswith("episodefile"):
+                return list(files)
+            raise AssertionError(endpoint)
+        return get
+
+    @patch("media._delete", return_value=True)
+    @patch("media.sonarr_get")
+    def test_whole_show_confirmed(self, sonarr_get, delete):
+        queue = [{"id": 1, "seriesId": 42, "seasonNumber": 2, "downloadId": "P"},
+                 {"id": 2, "seriesId": 42, "seasonNumber": 2, "downloadId": "P"}]
+        sonarr_get.side_effect = self._sonarr(queue)
+        prev = media.delete_show(81189)
+        self.assertEqual(prev["size"], "30.0 GB")
+        self.assertEqual(prev["downloadsToCancel"], 1)
+        out = media.delete_show(81189, confirm=prev["confirm"])
+        self.assertTrue(out["deleted"])
+        urls = [c.args[0] for c in delete.call_args_list]
+        self.assertEqual(len(urls), 2)  # one cancel per torrent, then the series
+        self.assertIn("queue/1?removeFromClient=true&blocklist=false", urls[0])
+        self.assertIn("series/42?deleteFiles=true&addImportListExclusion=false", urls[1])
+
+    @patch("media.sonarr_put")
+    @patch("media._delete", return_value=True)
+    @patch("media.sonarr_get")
+    def test_season_delete_unmonitors_then_deletes_only_that_season(self, sonarr_get, delete, sonarr_put):
+        files = [{"id": 11, "seasonNumber": 1}, {"id": 12, "seasonNumber": 1}, {"id": 21, "seasonNumber": 2}]
+        queue = [
+            {"id": 5, "seriesId": 42, "seasonNumber": 1, "downloadId": "S1"},
+            {"id": 6, "seriesId": 42, "seasonNumber": 1, "downloadId": "PACK"},
+            {"id": 7, "seriesId": 42, "seasonNumber": 2, "downloadId": "PACK"},
+        ]
+        sonarr_get.side_effect = self._sonarr(queue, files)
+        prev = media.delete_show(81189, seasons=[1])
+        self.assertEqual(prev["size"], "10.0 GB")
+        self.assertEqual(prev["files"], 2)
+        self.assertEqual(prev["downloadsToCancel"], 1)  # PACK also feeds season 2: kept
+        out = media.delete_show(81189, seasons=[1], confirm=prev["confirm"])
+        self.assertTrue(out["deleted"])
+        put = sonarr_put.call_args[0][1]
+        self.assertEqual([(x["seasonNumber"], x["monitored"]) for x in put["seasons"]], [(1, False), (2, True)])
+        calls = delete.call_args_list
+        self.assertIn("queue/5?", calls[0].args[0])
+        self.assertIn("episodefile/bulk", calls[1].args[0])
+        self.assertEqual(calls[1].kwargs["data"], {"episodeFileIds": [11, 12]})
+
+    @patch("media._delete")
+    @patch("media.sonarr_get")
+    def test_season_code_differs_from_whole_show_code(self, sonarr_get, delete):
+        sonarr_get.side_effect = self._sonarr()
+        whole = media.delete_show(81189)["confirm"]
+        out = media.delete_show(81189, seasons=[1], confirm=whole)
+        self.assertTrue(out["preview"])
+        delete.assert_not_called()
+
+    @patch("media.sonarr_get")
+    def test_season_that_does_not_exist(self, sonarr_get):
+        sonarr_get.side_effect = self._sonarr()
+        out = media.delete_show(81189, seasons=[9])
+        self.assertFalse(out["ok"])
+
+    def test_delete_media_validates_type(self):
+        self.assertFalse(media.delete_media("album", tmdb_id=1)["ok"])
+        self.assertFalse(media.delete_media("movie")["ok"])
+        self.assertFalse(media.delete_media("show")["ok"])
+
+
+class RedactTests(unittest.TestCase):
+    def test_failed_request_log_hides_telegram_token(self):
+        url = "https://api.telegram.org/bot8309685073:AAH-secret_Token/sendMessage"
+        with patch("media.urllib.request.urlopen", side_effect=OSError("boom")), \
+                self.assertLogs("media", level="ERROR") as logs:
+            media.api_request(url, {"x": 1})
+        out = "\n".join(logs.output)
+        self.assertNotIn("AAH-secret_Token", out)
+        self.assertNotIn("8309685073", out)
+        self.assertIn("api.telegram.org/bot<redacted>/sendMessage", out)
+
+    def test_redact_plex_token_and_leaves_others(self):
+        self.assertEqual(media._redact("http://plex:32400/x?a=1&X-Plex-Token=abc123"),
+                         "http://plex:32400/x?a=1&X-Plex-Token=<redacted>")
+        self.assertEqual(media._redact("http://radarr:7878/api/v3/movie"),
+                         "http://radarr:7878/api/v3/movie")
+
+
 if __name__ == "__main__":
     unittest.main()

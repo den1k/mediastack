@@ -105,6 +105,34 @@ class ApiDispatchTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["count"], 0)
 
+    @patch("media.delete_media")
+    def test_delete_endpoint(self, delete_media):
+        delete_media.return_value = {"ok": True, "preview": True, "confirm": "abc"}
+        body_in = {"type": "show", "tvdbId": 81189, "seasons": [1]}
+        status, body = api.dispatch("POST", "/api/v1/delete", "", body_in, self.auth, "1.1.1.1")
+        self.assertEqual(status, 200)
+        delete_media.assert_called_once_with(
+            media_type="show", tmdb_id=None, tvdb_id=81189, seasons=[1], confirm=None,
+        )
+
+    def test_delete_requires_post(self):
+        status, _ = api.dispatch("GET", "/api/v1/delete", "", None, self.auth, "1.1.1.1")
+        self.assertEqual(status, 405)
+
+    @patch("media.delete_media", return_value={"ok": True, "deleted": True})
+    def test_mcp_delete_tool(self, delete_media):
+        status, body = api.dispatch(
+            "POST", "/mcp", "",
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+             "params": {"name": "delete_media",
+                        "arguments": {"type": "movie", "tmdbId": 157336, "confirm": "abc"}}},
+            self.auth, "1.1.1.1",
+        )
+        self.assertEqual(status, 200)
+        delete_media.assert_called_once_with(
+            media_type="movie", tmdb_id=157336, tvdb_id=None, seasons=None, confirm="abc",
+        )
+
     def test_unknown_path_404(self):
         status, body = api.dispatch("GET", "/nope", "", None, self.auth, "1.1.1.1")
         self.assertEqual(status, 404)
@@ -125,7 +153,7 @@ class ApiDispatchTests(unittest.TestCase):
             self.auth, "1.1.1.1",
         )
         names = {t["name"] for t in body["result"]["tools"]}
-        self.assertEqual(names, {"search_media", "request_media", "get_request_status"})
+        self.assertEqual(names, {"search_media", "request_media", "get_request_status", "delete_media"})
 
     @patch("media.search_media")
     def test_mcp_tools_call_search(self, search_media):
