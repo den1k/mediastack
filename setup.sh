@@ -134,10 +134,14 @@ if [ -n "$QB_COOKIE" ]; then
     # qbit is left with dead sockets: "firewalled", 0 DHT nodes, all
     # torrents silently stalled). Also acts as a second kill-switch.
     # bypass_local_auth: lets the container healthcheck query the API
-    # without credentials; applies only to requests from inside the netns
-    # (LAN requests arrive via the docker bridge and still need auth).
+    # without credentials (requests from inside gluetun's netns).
+    # bypass_auth_subnet_whitelist: no WebUI login at all from loopback,
+    # the LAN, the docker bridges, or the tailnet (100.64.0.0/10). The
+    # stack is never exposed to the internet — remote access is Tailscale
+    # only — so the login prompt bought nothing. A password is still set
+    # so anything arriving from outside those subnets is refused.
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/app/setPreferences \
-        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true,\"dont_count_slow_torrents\":true,\"current_network_interface\":\"tun0\",\"bypass_local_auth\":true}" >/dev/null
+        -d "json={\"web_ui_password\":\"$MEDIA_PASS\",\"save_path\":\"/movies\",\"dht\":true,\"pex\":true,\"lsd\":true,\"max_ratio_enabled\":true,\"max_ratio\":0,\"max_ratio_act\":0,\"auto_tmm_enabled\":true,\"dont_count_slow_torrents\":true,\"current_network_interface\":\"tun0\",\"bypass_local_auth\":true,\"bypass_auth_subnet_whitelist_enabled\":true,\"bypass_auth_subnet_whitelist\":\"127.0.0.0/8,192.168.0.0/16,172.16.0.0/12,10.0.0.0/8,100.64.0.0/10\"}" >/dev/null
 
     # Create categories — downloads go directly to media folders
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
@@ -145,7 +149,7 @@ if [ -n "$QB_COOKIE" ]; then
     curl -s -b "SID=$QB_COOKIE" http://localhost:8080/api/v2/torrents/createCategory \
         -d "category=sonarr&savePath=/downloads" >/dev/null 2>&1 || true
 
-    log "qBittorrent configured (password: $MEDIA_PASS, no seeding)"
+    log "qBittorrent configured (no WebUI login from LAN/Tailscale, no seeding)"
 else
     err "Could not log into qBittorrent"
 fi
@@ -395,22 +399,23 @@ fi
 # 4d. Radarr — Set login credentials
 # ─────────────────────────────────────────────
 RADARR_AUTH=$(curl -s "http://localhost:7878/api/v3/config/host" -H "X-Api-Key: $RADARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
-if [ "$RADARR_AUTH" = "none" ]; then
+if [ "$RADARR_AUTH" != "external" ]; then
     curl -s "http://localhost:7878/api/v3/config/host" -H "X-Api-Key: $RADARR_KEY" | python3 -c "
 import sys,json
 d = json.load(sys.stdin)
-d['authenticationMethod'] = 'forms'
-d['username'] = '$MEDIA_USER'
-d['password'] = '$MEDIA_PASS'
-d['passwordConfirmation'] = '$MEDIA_PASS'
+# 'external' = no login at all. Safe here: nothing is port-forwarded and
+# remote access is Tailscale-only. 'disabledForLocalAddresses' would still
+# prompt over Tailscale, whose 100.64.0.0/10 addresses aren't "local".
+d['authenticationMethod'] = 'external'
+d['authenticationRequired'] = 'disabledForLocalAddresses'
 print(json.dumps(d))
 " | curl -s -X PUT "http://localhost:7878/api/v3/config/host" \
         -H "X-Api-Key: $RADARR_KEY" \
         -H "Content-Type: application/json" \
         -d @- >/dev/null
-    log "Radarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+    log "Radarr → authentication disabled (Tailscale-only access)"
 else
-    log "Radarr → login already configured (skipped)"
+    log "Radarr → authentication already disabled (skipped)"
 fi
 
 # ─────────────────────────────────────────────
@@ -556,20 +561,21 @@ log "Sonarr → RSS sync interval set to 360 min"
 
 # Login credentials
 SONARR_AUTH=$(curl -s "http://localhost:8989/api/v3/config/host" -H "X-Api-Key: $SONARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
-if [ "$SONARR_AUTH" = "none" ]; then
+if [ "$SONARR_AUTH" != "external" ]; then
     curl -s "http://localhost:8989/api/v3/config/host" -H "X-Api-Key: $SONARR_KEY" | python3 -c "
 import sys,json
 d = json.load(sys.stdin)
-d['authenticationMethod'] = 'forms'
-d['username'] = '$MEDIA_USER'
-d['password'] = '$MEDIA_PASS'
-d['passwordConfirmation'] = '$MEDIA_PASS'
+# 'external' = no login at all. Safe here: nothing is port-forwarded and
+# remote access is Tailscale-only. 'disabledForLocalAddresses' would still
+# prompt over Tailscale, whose 100.64.0.0/10 addresses aren't "local".
+d['authenticationMethod'] = 'external'
+d['authenticationRequired'] = 'disabledForLocalAddresses'
 print(json.dumps(d))
 " | curl -s -X PUT "http://localhost:8989/api/v3/config/host" \
         -H "X-Api-Key: $SONARR_KEY" -H "Content-Type: application/json" -d @- >/dev/null
-    log "Sonarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+    log "Sonarr → authentication disabled (Tailscale-only access)"
 else
-    log "Sonarr → login already configured (skipped)"
+    log "Sonarr → authentication already disabled (skipped)"
 fi
 
 # Telegram notifications
@@ -648,22 +654,23 @@ add_prowlarr_app "Sonarr" "Sonarr" "Sonarr" "http://sonarr:8989" "$SONARR_KEY" "
 # 7a. Prowlarr — Set login credentials
 # ─────────────────────────────────────────────
 PROWLARR_AUTH=$(curl -s "http://localhost:9696/api/v1/config/host" -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "import sys,json; print(json.load(sys.stdin)['authenticationMethod'])" 2>/dev/null)
-if [ "$PROWLARR_AUTH" = "none" ]; then
+if [ "$PROWLARR_AUTH" != "external" ]; then
     curl -s "http://localhost:9696/api/v1/config/host" -H "X-Api-Key: $PROWLARR_KEY" | python3 -c "
 import sys,json
 d = json.load(sys.stdin)
-d['authenticationMethod'] = 'forms'
-d['username'] = '$MEDIA_USER'
-d['password'] = '$MEDIA_PASS'
-d['passwordConfirmation'] = '$MEDIA_PASS'
+# 'external' = no login at all. Safe here: nothing is port-forwarded and
+# remote access is Tailscale-only. 'disabledForLocalAddresses' would still
+# prompt over Tailscale, whose 100.64.0.0/10 addresses aren't "local".
+d['authenticationMethod'] = 'external'
+d['authenticationRequired'] = 'disabledForLocalAddresses'
 print(json.dumps(d))
 " | curl -s -X PUT "http://localhost:9696/api/v1/config/host" \
         -H "X-Api-Key: $PROWLARR_KEY" \
         -H "Content-Type: application/json" \
         -d @- >/dev/null
-    log "Prowlarr → login set ($MEDIA_USER / $MEDIA_PASS)"
+    log "Prowlarr → authentication disabled (Tailscale-only access)"
 else
-    log "Prowlarr → login already configured (skipped)"
+    log "Prowlarr → authentication already disabled (skipped)"
 fi
 
 # ─────────────────────────────────────────────
@@ -910,20 +917,18 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
                 {"command": "help", "description": "Show available commands"}
             ]
         }' >/dev/null 2>&1
-    LOCAL_IP_DESC=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "NAS-IP")
-    curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyDescription" \
-        -H "Content-Type: application/json" \
-        -d "{\"description\": \"Media download bot.\n\n/movie — add a movie\n/show — add a TV show\n/season — download more seasons\n/downloads — active downloads\n\nServices:\n- Plex: http://${LOCAL_IP_DESC}:32400/web\n- Radarr: http://${LOCAL_IP_DESC}:7878\n- Sonarr: http://${LOCAL_IP_DESC}:8989\n- qBittorrent: http://${LOCAL_IP_DESC}:8080\n- Prowlarr: http://${LOCAL_IP_DESC}:9696\n\nLogin: $MEDIA_USER / $MEDIA_PASS\"}" >/dev/null 2>&1
-    curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setMyShortDescription" \
-        -H "Content-Type: application/json" \
-        -d "{\"short_description\": \"Movies & TV. Plex ${LOCAL_IP_DESC}:32400 | Radarr :7878 | Sonarr :8989 | qBit :8080\"}" >/dev/null 2>&1
+    # Every service has its own tailnet node (ts-* sidecars): https://<service>.<tailnet>.
+    TS_HOST=$(/var/packages/Tailscale/target/bin/tailscale status --json 2>/dev/null \
+        | python3 -c "import sys,json; print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)
+    TS_HOST="${TS_HOST:-${TAILSCALE_HOST:-synas.taileb2294.ts.net}}"
+    TAILNET="${TS_HOST#*.}"
+    # The description and short description are NOT set here: bot.py sets both
+    # on every start (register_commands), so anything written here is overwritten
+    # the next time the monitor container restarts. One owner avoids the drift.
     log "Telegram bot commands registered"
 
     # Send startup message
     if [ -n "$TELEGRAM_CHAT_ID" ]; then
-        # Detect local IP (hostname -I doesn't work on Synology)
-        LOCAL_IP=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
-
         MSG="🎬 <b>Media Stack is ready!</b>\n\n"
         MSG="${MSG}<b>Commands:</b>\n"
         MSG="${MSG}/movie — search and add a movie\n"
@@ -931,12 +936,13 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
         MSG="${MSG}/season — download more seasons\n"
         MSG="${MSG}/downloads — active downloads\n\n"
         MSG="${MSG}You'll get automatic notifications when downloads start, are ready to stream (5%), and complete.\n\n"
-        MSG="${MSG}<b>Services:</b>\n"
-        MSG="${MSG}• Plex: http://${LOCAL_IP}:32400/web\n"
-        MSG="${MSG}• Radarr: http://${LOCAL_IP}:7878\n"
-        MSG="${MSG}• Sonarr: http://${LOCAL_IP}:8989\n"
-        MSG="${MSG}• qBittorrent: http://${LOCAL_IP}:8080\n"
-        MSG="${MSG}• Prowlarr: http://${LOCAL_IP}:9696\n\n"
+        MSG="${MSG}<b>Services</b> (Tailscale, no login):\n"
+        MSG="${MSG}• Plex: https://plex.${TAILNET}/web\n"
+        MSG="${MSG}• Jellyfin: https://jellyfin.${TAILNET}\n"
+        MSG="${MSG}• Radarr: https://radarr.${TAILNET}\n"
+        MSG="${MSG}• Sonarr: https://sonarr.${TAILNET}\n"
+        MSG="${MSG}• qBittorrent: https://qbittorrent.${TAILNET}\n"
+        MSG="${MSG}• Prowlarr: https://prowlarr.${TAILNET}\n\n"
         MSG="${MSG}<b>Tip:</b> Register first with /start ${MEDIA_PASS}"
         curl -sf -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
             -H "Content-Type: application/json" \
@@ -971,31 +977,46 @@ fi
 #   qBittorrent (network_mode: service:gluetun) does not come back after a
 #   reboot: Docker restart policies ignore depends_on ordering, so qbittorrent
 #   starts before gluetun is healthy and dies (chronic 40h-outage bug,
-#   fixed 2026-07-15). A oneshot unit re-runs `compose up -d` at boot,
-#   which brings the stack up in proper dependency order.
+#   fixed 2026-07-15). A timer re-runs `compose up -d` at boot and every
+#   5 min, which brings the stack up in proper dependency order and
+#   recreates qbittorrent whenever gluetun has been recreated.
 # ─────────────────────────────────────────────
 echo ""
 if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ] && [ "$(id -u)" = "0" ]; then
     info "Installing boot recovery service..."
     STACK_DIR="$(cd "$(dirname "$0")" && pwd)"
     chmod +x "$STACK_DIR/boot-recover-mediastack.sh"
+    # Service + timer (boot and every 5 min) rather than a one-shot at boot:
+    # on 2026-11-23 the one-shot fired before /volume2 was mounted (203/EXEC)
+    # and never retried; it also can't catch gluetun being recreated later.
+    # ConditionPathExists makes an early tick skip instead of fail.
     cat > /etc/systemd/system/mediastack-boot.service <<EOF
 [Unit]
-Description=Mediastack boot recovery (bring stack up so qBittorrent attaches to gluetun after reboot)
+Description=Mediastack watchdog (compose up -d: restarts dead services, reattaches qBittorrent to gluetun)
 After=pkg-ContainerManager-dockerd.service network-online.target
-Wants=network-online.target pkg-ContainerManager-dockerd.service
+Wants=network-online.target
+ConditionPathExists=$STACK_DIR/boot-recover-mediastack.sh
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
-ExecStart=$STACK_DIR/boot-recover-mediastack.sh
+ExecStart=/bin/sh $STACK_DIR/boot-recover-mediastack.sh
+EOF
+    cat > /etc/systemd/system/mediastack-boot.timer <<EOF
+[Unit]
+Description=Run mediastack watchdog at boot and every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    systemctl enable mediastack-boot.service >/dev/null 2>&1
-    log "Boot recovery installed (mediastack-boot.service → $STACK_DIR/boot-recover-mediastack.sh)"
+    systemctl disable mediastack-boot.service >/dev/null 2>&1  # now driven by the timer
+    systemctl enable mediastack-boot.timer >/dev/null 2>&1  # DSM systemd has no --now
+    systemctl start mediastack-boot.timer
+    log "Watchdog installed (mediastack-boot.timer → $STACK_DIR/boot-recover-mediastack.sh every 5 min)"
 else
     warn "Skipping boot recovery install (needs root + systemd; on Synology run setup.sh as root)"
 fi
@@ -1037,7 +1058,8 @@ echo "============================================"
 echo "  Setup Complete!"
 echo "============================================"
 echo ""
-echo "  Login:        $MEDIA_USER / $MEDIA_PASS (all services)"
+echo "  Web UIs:      no login (Tailscale/LAN only — nothing is port-forwarded)"
+echo "  Telegram bot: register with /start $MEDIA_PASS"
 echo ""
 echo "  Services:"
 echo "    Radarr:       http://localhost:7878"

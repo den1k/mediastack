@@ -15,7 +15,9 @@ QB_PASS = os.environ.get("QB_PASS", "mediastack2026")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
-LOCAL_IP = os.environ.get("LOCAL_IP", "localhost")
+# Human-facing links use each service's tailnet node (ts-* sidecars), same as bot.py.
+TAILSCALE_HOST = os.environ.get("TAILSCALE_HOST", "synas.taileb2294.ts.net")
+TAILNET = TAILSCALE_HOST.split(".", 1)[1] if "." in TAILSCALE_HOST else TAILSCALE_HOST
 PLEX_URL = os.environ.get("PLEX_URL", "http://plex:32400")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
 
@@ -79,36 +81,117 @@ def progress_bar(pct):
 # ── qBittorrent ──────────────────────────────────────────────────────────────
 
 _qb_cookie = None
+_qb_ready = False
+
+
+def _qb_request(path):
+    """GET a qBittorrent API path, attaching the session cookie if we hold one."""
+    req = urllib.request.Request(f"{QB_URL}/api/v2/{path}")
+    if _qb_cookie:
+        req.add_header("Cookie", _qb_cookie)
+    return urllib.request.urlopen(req, timeout=10)
 
 
 def qb_login():
-    global _qb_cookie
+    """Connect to qBittorrent, with or without a session.
+
+    qBittorrent bypasses auth for our subnets (see README → Authentication), and
+    a bypassed login returns no Set-Cookie — there is no session to hold. So the
+    cookie is optional: what settles it is whether a real API call answers.
+    """
+    global _qb_cookie, _qb_ready
+    _qb_cookie = None
     data = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
     req = urllib.request.Request(f"{QB_URL}/api/v2/auth/login", data=data)
     try:
         resp = urllib.request.urlopen(req, timeout=10)
+        resp.read()
         for cookie in resp.headers.get_all("Set-Cookie") or []:
             if "SID=" in cookie:
                 _qb_cookie = cookie.split(";")[0]
-                return True
+                break
     except Exception as e:
         log.error(f"qBittorrent login failed: {e}")
-    return False
+    try:
+        _qb_ready = bool(_qb_request("app/version").read())
+    except Exception as e:
+        log.error(f"qBittorrent not reachable: {e}")
+        _qb_ready = False
+    return _qb_ready
 
 
 def qb_torrents():
-    global _qb_cookie
-    if not _qb_cookie:
+    global _qb_cookie, _qb_ready
+    if not _qb_ready:
         if not qb_login():
             return []
-    req = urllib.request.Request(f"{QB_URL}/api/v2/torrents/info")
-    req.add_header("Cookie", _qb_cookie)
     try:
-        resp = urllib.request.urlopen(req, timeout=10)
-        return json.loads(resp.read())
+        return json.loads(_qb_request("torrents/info").read())
     except Exception:
         _qb_cookie = None
+        _qb_ready = False
         return []
+
+
+# ── Fake-release guard ──────────────────────────────────────────────────────
+# Public indexers serve ~1 GB Windows executables named like real episodes and
+# movies. Nothing here runs Windows, so any torrent carrying one is a fake: drop
+# it as soon as its file list is known, via the owning *arr (blocklist + search
+# again) so the fake never downloads and never triggers "Download complete".
+
+BLOCKED_EXTENSIONS = (".exe", ".msi", ".scr", ".bat", ".cmd", ".lnk")
+ARR = {
+    "radarr": (os.environ.get("RADARR_URL", "http://radarr:7878"), os.environ.get("RADARR_API_KEY", "")),
+    "sonarr": (os.environ.get("SONARR_URL", "http://sonarr:8989"), os.environ.get("SONARR_API_KEY", "")),
+}
+
+
+def _qb_post(path, fields):
+    req = urllib.request.Request(f"{QB_URL}/api/v2/{path}", data=urllib.parse.urlencode(fields).encode())
+    if _qb_cookie:
+        req.add_header("Cookie", _qb_cookie)
+    return urllib.request.urlopen(req, timeout=10)
+
+
+def blocked_files(h):
+    """Names of blocked files in torrent h; None while metadata is still loading."""
+    files = json.loads(_qb_request(f"torrents/files?hash={h}").read())
+    if not files:
+        return None
+    return [f["name"] for f in files if f["name"].lower().endswith(BLOCKED_EXTENSIONS)]
+
+
+def arr_remove(arr, h):
+    """Remove + blocklist the queue item for torrent h; Arr then searches again. False if not queued (yet)."""
+    url, key = ARR[arr]
+    req = urllib.request.Request(f"{url}/api/v3/queue?pageSize=1000", headers={"X-Api-Key": key})
+    for r in json.loads(urllib.request.urlopen(req, timeout=15).read())["records"]:
+        if r.get("downloadId", "").lower() == h:
+            req = urllib.request.Request(
+                f"{url}/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=true",
+                method="DELETE", headers={"X-Api-Key": key})
+            urllib.request.urlopen(req, timeout=15)
+            return True
+    return False
+
+
+def reject_fake(t, bad, first_seen, now):
+    """Drop a fake torrent. Returns False to retry on the next poll."""
+    h, cat = t["hash"], (t.get("category") or "").lower()
+    arr = next((a for a in ARR if a in cat), None)
+    if arr and arr_remove(arr, h):
+        how = f"blocklisted in {arr.capitalize()}, searching for another release"
+    elif arr and now - first_seen < 300:
+        return False  # the *arr hasn't picked the download up into its queue yet
+    else:
+        _qb_post("torrents/delete", {"hashes": h, "deleteFiles": "true"})
+        how = "deleted from qBittorrent"
+    send_telegram(
+        f"🚫 <b>Blocked fake release</b>\n\n"
+        f"🎬 {t['name']}\n"
+        f"Contains {', '.join(bad)} — {how}.")
+    log.warning(f"Blocked fake ({', '.join(bad)}): {t['name']} — {how}")
+    return True
 
 
 # ── Milestone Checker ────────────────────────────────────────────────────────
@@ -135,6 +218,23 @@ def check_milestones():
         ms = torrents_state[h]["milestones"]
         first_seen = torrents_state[h]["first_seen"]
 
+        # Hold all notifications until the file list has been vetted
+        if "vetted" not in ms:
+            try:
+                bad = blocked_files(h)
+                if bad is None:
+                    continue
+                if bad:
+                    if reject_fake(t, bad, first_seen, now):
+                        ms.update({"vetted", "rejected"})
+                    continue
+                ms.add("vetted")
+            except Exception as e:
+                log.error(f"Fake check failed for {name}: {e}")
+                continue
+        if "rejected" in ms:
+            continue
+
         # ── Download started
         if "start" not in ms and state in ACTIVE_STATES:
             ms.add("start")
@@ -144,11 +244,12 @@ def check_milestones():
                 f"💾 {size}\n\n"
                 f"You can start watching on Plex once enough has downloaded.\n\n"
                 f"<b>Services:</b>\n"
-                f"• Plex: http://{LOCAL_IP}:32400/web\n"
-                f"• Radarr: http://{LOCAL_IP}:7878\n"
-                f"• Sonarr: http://{LOCAL_IP}:8989\n"
-                f"• qBittorrent: http://{LOCAL_IP}:8080\n"
-                f"• Prowlarr: http://{LOCAL_IP}:9696")
+                f"• Plex: https://plex.{TAILNET}/web\n"
+                f"• Jellyfin: https://jellyfin.{TAILNET}\n"
+                f"• Radarr: https://radarr.{TAILNET}\n"
+                f"• Sonarr: https://sonarr.{TAILNET}\n"
+                f"• qBittorrent: https://qbittorrent.{TAILNET}\n"
+                f"• Prowlarr: https://prowlarr.{TAILNET}")
             log.info(f"Notified: started — {name}")
             plex_scan()
 
@@ -188,7 +289,7 @@ def check_milestones():
     # Clean up finished torrents
     active_hashes = {t["hash"] for t in torrents}
     for h in list(torrents_state.keys()):
-        if h not in active_hashes and "done" in torrents_state[h]["milestones"]:
+        if h not in active_hashes and torrents_state[h]["milestones"] & {"done", "rejected"}:
             del torrents_state[h]
 
 

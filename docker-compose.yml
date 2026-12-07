@@ -107,8 +107,9 @@ services:
     # tun0 and stalls silently: connection "firewalled", dht_nodes 0, every
     # torrent frozen — while plain curl from the same netns still works.
     # So the healthcheck must ask qBittorrent for ITS OWN network view
-    # (DHT node count), not test generic connectivity. Requires the WebUI
-    # "bypass auth for localhost" setting. Autoheal restarts us on unhealthy.
+    # (DHT node count), not test generic connectivity. Works unauthenticated
+    # because the WebUI bypasses auth for localhost and the LAN/tailnet
+    # subnets (setup.sh). Autoheal restarts us on unhealthy.
     healthcheck:
       test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:8080/api/v2/sync/maindata | grep -qE '\"dht_nodes\":[1-9]'"]
       interval: 60s
@@ -118,8 +119,9 @@ services:
 
   # ===========================================================================
   # AUTOHEAL — Restarts unhealthy containers (Docker doesn't do this natively)
-  # Watches containers labeled autoheal=true; currently just qBittorrent,
-  # whose healthcheck catches the stale-tunnel stall after gluetun VPN bounces.
+  # Watches containers labeled autoheal=true: qBittorrent (stale-tunnel stall
+  # after gluetun VPN bounces) plus the arrs, Plex and Jellyfin (hung web UI).
+  # Exited containers are handled by the mediastack-boot.timer watchdog.
   # ===========================================================================
   autoheal:
     image: willfarrell/autoheal:latest
@@ -156,7 +158,14 @@ services:
       - mediastack
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:9696/ping || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
 
   # ===========================================================================
   # RADARR — Movie Manager
@@ -187,7 +196,14 @@ services:
       - mediastack
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:7878/ping || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
 
   # ===========================================================================
   # SONARR — TV Show Manager
@@ -218,7 +234,14 @@ services:
       - mediastack
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:8989/ping || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
 
   # ===========================================================================
   # PLEX — Media Server
@@ -261,7 +284,14 @@ services:
       - mediastack
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:32400/identity || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
 
   # ===========================================================================
   # JELLYFIN — Watch-together (SyncPlay) server
@@ -299,7 +329,14 @@ services:
       - mediastack
     labels:
       - "com.centurylinklabs.watchtower.scope=mediastack"
+      - "autoheal=true"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 10 http://localhost:8096/health || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 5m
 
   # ===========================================================================
   # SEARCHARR — RETIRED (2026-07-17)
@@ -336,6 +373,9 @@ services:
       - MEDIA_PASS=${MEDIA_PASS:-mediastack2026}
       - PROWLARR_URL=http://prowlarr:9696
       - LOCAL_IP=${LOCAL_IP:-localhost}
+      # Tailnet name of the NAS — the bot hands out URLs people open from
+      # their phones, and the stack is only reachable over Tailscale.
+      - TAILSCALE_HOST=${TAILSCALE_HOST:-synas.taileb2294.ts.net}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
       - POLL_INTERVAL=15
@@ -345,6 +385,135 @@ services:
     # No watchtower scope label: monitor is a locally-built image, so
     # Watchtower can't pull updates for it (would 401 on Docker Hub).
     # Updates are handled by the git pull + `docker compose up -d --build` flow.
+    restart: unless-stopped
+
+  # ===========================================================================
+  # TAILSCALE SIDECARS — one tailnet node per service, so each gets a real
+  # hostname instead of a port: https://radarr.taileb2294.ts.net etc.
+  #
+  # MagicDNS resolves node names only — there are no subdomains of
+  # synas.taileb2294.ts.net — so each service needs its own node. Each sidecar
+  # runs in userspace mode (no NET_ADMIN, no /dev/net/tun) and reverse-proxies
+  # to the app over the mediastack bridge, so the apps themselves are
+  # untouched: prowlarr→radarr, monitor→sonarr and the published ports all
+  # keep working exactly as before.
+  #
+  # TS_AUTHKEY is only read on first registration; after that each node runs
+  # from its saved state in config/tailscale/state/<name>.
+  # ===========================================================================
+
+  ts-plex:
+    image: tailscale/tailscale:latest
+    container_name: ts-plex
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=plex
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/plex.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/plex:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  ts-jellyfin:
+    image: tailscale/tailscale:latest
+    container_name: ts-jellyfin
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=jellyfin
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/jellyfin.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/jellyfin:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  ts-qbittorrent:
+    image: tailscale/tailscale:latest
+    container_name: ts-qbittorrent
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=qbittorrent
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/qbittorrent.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/qbittorrent:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  ts-radarr:
+    image: tailscale/tailscale:latest
+    container_name: ts-radarr
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=radarr
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/radarr.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/radarr:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  ts-sonarr:
+    image: tailscale/tailscale:latest
+    container_name: ts-sonarr
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=sonarr
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/sonarr.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/sonarr:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
+    restart: unless-stopped
+
+  ts-prowlarr:
+    image: tailscale/tailscale:latest
+    container_name: ts-prowlarr
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=prowlarr
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/serve/prowlarr.json
+      - TS_USERSPACE=true
+      - TZ=${TZ}
+    volumes:
+      - ./config/tailscale/state/prowlarr:/var/lib/tailscale
+      - ./config/tailscale/serve:/serve:ro
+    networks:
+      - mediastack
+    labels:
+      - "com.centurylinklabs.watchtower.scope=mediastack"
     restart: unless-stopped
 
   # ===========================================================================

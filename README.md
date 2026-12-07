@@ -33,6 +33,7 @@ You (Telegram)
 | **Sonarr** | TV show manager. Same as Radarr but for series. Downloads episodes sequentially. | 8989 |
 | **Prowlarr** | Indexer manager. Searches across Knaben, YTS, TPB, TorrentGalaxy, LimeTorrents. Auto-syncs indexers to Radarr and Sonarr. | 9696 |
 | **Plex** | Media server for streaming. Movies and TV shows playable while still downloading (sequential download). Direct play preferred. Hardware transcoding requires **Plex Pass** (Jellyfin offered this free — see Hardware Transcoding section). | 32400 |
+| **Jellyfin** | Second media server, used for SyncPlay watch-together sessions with friends. QSV hardware transcoding enabled. Remote access via Tailscale: `http://synas.taileb2294.ts.net:8096` (or `http://100.75.249.0:8096` by tailnet IP). | 8096 |
 | **Monitor** | Telegram bot + download tracker. `/movie <title>`, `/show <title>`, `/season`, `/downloads` with poster images. Sends notifications at milestones (0%, 5%, 10min, 100%). Health checks every 2 minutes — alerts if any service goes down, notifies when it recovers. *(Replaced Searcharr 2026-07-17 — two bots on one Telegram token 409-conflict and randomly split commands.)* | — |
 | **Watchtower** | Auto-updates all container images weekly (Sunday 4 AM). Sends Telegram notification when containers are updated. Scoped to this project only. | — |
 
@@ -165,15 +166,20 @@ ssh root@<nas-ip> 'cd /volume2/docker/mediastack && PATH="/usr/local/bin:$PATH" 
 
 Services should be accessible at:
 
-| Service | URL |
-|---------|-----|
-| Plex | `http://<nas-ip>:32400/web` |
-| Radarr | `http://<nas-ip>:7878` |
-| Sonarr | `http://<nas-ip>:8989` |
-| qBittorrent | `http://<nas-ip>:8080` |
-| Prowlarr | `http://<nas-ip>:9696` |
+| Service | URL (LAN) | URL (Tailscale) |
+|---------|-----------|-----------------|
+| Plex | `http://<nas-ip>:32400/web` | `http://synas.taileb2294.ts.net:32400/web` |
+| Jellyfin | `http://<nas-ip>:8096` | `http://synas.taileb2294.ts.net:8096` |
+| Radarr | `http://<nas-ip>:7878` | `http://synas.taileb2294.ts.net:7878` |
+| Sonarr | `http://<nas-ip>:8989` | `http://synas.taileb2294.ts.net:8989` |
+| qBittorrent | `http://<nas-ip>:8080` | `http://synas.taileb2294.ts.net:8080` |
+| Prowlarr | `http://<nas-ip>:9696` | `http://synas.taileb2294.ts.net:9696` |
 
-Login for all: `MEDIA_USER` / `MEDIA_PASS` from your `.env`
+**No login.** Radarr, Sonarr, Prowlarr and qBittorrent have authentication
+disabled — nothing in this stack is port-forwarded, and remote access is
+Tailscale-only, so the login prompt only ever got in the way. See
+[Authentication](#authentication) for exactly what that means and what it
+does *not* cover (Plex and Jellyfin still use accounts).
 
 Telegram bot: send `/start <MEDIA_PASS>` then `/movie <title>`
 
@@ -248,12 +254,98 @@ If you don't have Plex Pass and need free hardware transcoding, swap back to Jel
 | `WIREGUARD_PRIVATE_KEY` | From Surfshark manual setup page | Base64 string |
 | `WIREGUARD_ADDRESSES` | From Surfshark .conf file | `10.14.0.2/16` |
 | `SERVER_COUNTRIES` | VPN server location | `United States` |
-| `MEDIA_USER` | Shared login username for all services + Telegram bot password | `admin` |
-| `MEDIA_PASS` | Shared login password | `mediastack2026` |
+| `MEDIA_USER` | qBittorrent WebUI username (unused in practice — auth is bypassed) | `admin` |
+| `MEDIA_PASS` | qBittorrent WebUI password **and** the Telegram bot's `/start` password | `mediastack2026` |
+| `TAILSCALE_HOST` | Tailnet name of the NAS; the bot uses it for the URLs it hands out | `synas.taileb2294.ts.net` |
 | `TELEGRAM_BOT_TOKEN` | From @BotFather | `123456:ABC-DEF` |
 | `TELEGRAM_CHAT_ID` | From @userinfobot | `123456789` |
 | `RADARR_API_KEY` | Auto-filled by setup.sh | Leave empty |
 | `LAN_SUBNET` | Your local network CIDR | `192.168.1.0/24` |
+
+## Service Hostnames (Tailscale sidecars)
+
+Each service has its own tailnet node, so it gets a real hostname instead of a
+port number:
+
+| Service | URL | Backend |
+|---------|-----|---------|
+| Plex | `https://plex.taileb2294.ts.net` | `plex:32400` |
+| Jellyfin | `https://jellyfin.taileb2294.ts.net` | `jellyfin:8096` |
+| qBittorrent | `https://qbittorrent.taileb2294.ts.net` | `gluetun:8080` |
+| Radarr | `https://radarr.taileb2294.ts.net` | `radarr:7878` |
+| Sonarr | `https://sonarr.taileb2294.ts.net` | `sonarr:8989` |
+| Prowlarr | `https://prowlarr.taileb2294.ts.net` | `prowlarr:9696` |
+
+Real HTTPS — Tailscale issues the certs, no browser warnings.
+
+**Why one node per service.** MagicDNS resolves node names and nothing else;
+Tailscale has no custom DNS records, so `radarr.synas.taileb2294.ts.net` can't
+exist. A hostname per service therefore means a tailnet node per service. Each
+`ts-*` sidecar runs in userspace mode (no `NET_ADMIN`, no `/dev/net/tun`) and
+reverse-proxies over the mediastack bridge via `TS_SERVE_CONFIG`
+(`config/tailscale/serve/<name>.json`). The apps are untouched: `prowlarr` →
+`radarr`, `monitor` → `sonarr` and every published port still work as before,
+so `http://synas.taileb2294.ts.net:7878` keeps working alongside the new name.
+
+Three things worth knowing:
+
+- **Friends' shares don't carry over.** Sharing is per node. Anyone you shared
+  the `synas` node with (Jellyfin watch-together) sees only that node — they'll
+  keep using `synas.taileb2294.ts.net:8096` unless you also share
+  `jellyfin.taileb2294.ts.net` with them.
+- **Plex and Jellyfin apps still use IP:port.** The new names serve the web UIs
+  fine, but Plex clients, Swiftfin and the Chromecast connect directly by
+  address — leave Plex's `customConnections` alone.
+- **Node key expiry.** Untagged nodes go offline when their key expires
+  (default 180 days). Register them with a tagged auth key, or disable key
+  expiry for the six nodes in the admin console.
+
+### Adding a service
+
+1. Drop a serve config in `config/tailscale/serve/<name>.json` — copy an
+   existing one and change the `Proxy` target.
+2. Add a `ts-<name>` block to `docker-compose.yml` (copy `ts-radarr`, change
+   `TS_HOSTNAME`, `TS_SERVE_CONFIG` and the state volume).
+3. Create the state dir first — DSM's Docker won't create bind-mount targets:
+   `mkdir -p config/tailscale/state/<name>`.
+4. `docker compose up -d ts-<name>`.
+
+**Don't set `hostname:` on a sidecar.** `TS_HOSTNAME` is what names the tailnet
+node; a Docker `hostname:` matching the backend (`hostname: radarr` on
+`ts-radarr`) makes Docker's DNS resolve `radarr` to the *sidecar*, so it
+proxies to its own port 7878 and every request 502s.
+
+## Authentication
+
+The web UIs have no login. This is deliberate, and it rests entirely on the
+network design: no port on this stack is forwarded from the router, so the
+only ways in are the LAN and the tailnet.
+
+| Service | Auth | How |
+|---------|------|-----|
+| Radarr / Sonarr / Prowlarr | none | `authenticationMethod = external` |
+| qBittorrent | none from LAN/tailnet | `bypass_auth_subnet_whitelist` |
+| Plex | Plex account | can't be disabled — account-based by design |
+| Jellyfin | Jellyfin account | can't be disabled; friends have their own users |
+| Telegram bot | `/start <MEDIA_PASS>` | **kept** — the bot *is* internet-facing |
+
+Two things are worth being clear about:
+
+- `authenticationRequired = disabledForLocalAddresses` is **not** enough for
+  Tailscale. The \*arr apps count 10/8, 172.16/12 and 192.168/16 as "local";
+  Tailscale hands out 100.64.0.0/10, which they treat as remote and prompt
+  for. `external` is what actually removes the prompt.
+- qBittorrent has no "no auth" switch, so the subnet whitelist does the job:
+  `127.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, 100.64.0.0/10`.
+  A password is still set, so a request from anywhere else is still refused.
+
+This also means **anything on the LAN gets in unauthenticated** — a guest on
+the wifi, an IoT device, a roommate. That is the trade being made. If the LAN
+ever stops being trusted, drop `192.168.0.0/16` from the qBittorrent
+whitelist and put the \*arr apps back on `forms`.
+
+API keys are unaffected: Radarr/Sonarr/Prowlarr still require `X-Api-Key`
+for API calls, which is what the monitor bot uses.
 
 ## Network Design
 

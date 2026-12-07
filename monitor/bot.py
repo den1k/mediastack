@@ -23,6 +23,33 @@ QB_USER = os.environ.get("QB_USER", "admin")
 QB_PASS = os.environ.get("QB_PASS", "mediastack2026")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
 
+# Human-facing URLs. The *_URL values above are in-network addresses (docker
+# DNS, gluetun's netns) and are useless to a phone; these are the tailnet
+# addresses, which is how the stack is reached from anywhere. No login on any
+# of them — see README → Authentication.
+TAILSCALE_HOST = os.environ.get("TAILSCALE_HOST", "synas.taileb2294.ts.net")
+
+# Every service has its own tailnet node (the ts-* sidecars), so each answers on
+# https://<node>.<tailnet> with no port. Derive the tailnet from the NAS's own
+# name so there is still just the one thing to change if it's ever renamed.
+TAILNET = TAILSCALE_HOST.split(".", 1)[1] if "." in TAILSCALE_HOST else TAILSCALE_HOST
+
+SERVICES = [
+    ("Plex", "plex", "/web"),
+    ("Jellyfin", "jellyfin", ""),
+    ("qBittorrent", "qbittorrent", ""),
+    ("Radarr", "radarr", ""),
+    ("Sonarr", "sonarr", ""),
+    ("Prowlarr", "prowlarr", ""),
+]
+
+
+def service_url(node, path=""):
+    return f"https://{node}.{TAILNET}{path}"
+
+
+QB_WEBUI_URL = os.environ.get("QB_WEBUI_URL") or service_url("qbittorrent")
+
 # State
 pending_searches = {}  # chat_id -> list of search results
 pending_show_searches = {}  # chat_id -> list of show search results
@@ -284,49 +311,79 @@ def add_movie(tmdb_id, title, year):
 # ── qBittorrent ──────────────────────────────────────────────────────────────
 
 _qb_cookie = None
+_qb_ready = False
+
+
+def _qb_request(path):
+    """GET a qBittorrent API path, attaching the session cookie if we hold one."""
+    req = urllib.request.Request(f"{QB_URL}/api/v2/{path}")
+    if _qb_cookie:
+        req.add_header("Cookie", _qb_cookie)
+    return urllib.request.urlopen(req, timeout=10)
+
 
 def qb_login():
-    global _qb_cookie
+    """Connect to qBittorrent, with or without a session.
+
+    qBittorrent bypasses auth for our subnets (see README → Authentication), and
+    a bypassed login returns no Set-Cookie — there is no session to hold. So the
+    cookie is optional: what settles it is whether a real API call answers.
+    """
+    global _qb_cookie, _qb_ready
+    _qb_cookie = None
     data = urllib.parse.urlencode({"username": QB_USER, "password": QB_PASS}).encode()
     req = urllib.request.Request(f"{QB_URL}/api/v2/auth/login", data=data)
     try:
         resp = urllib.request.urlopen(req, timeout=10)
+        resp.read()
         for cookie in resp.headers.get_all("Set-Cookie") or []:
             if "SID=" in cookie:
                 _qb_cookie = cookie.split(";")[0]
-                return True
+                break
     except Exception as e:
         log.error(f"qBittorrent login failed: {e}")
-    return False
+    try:
+        _qb_ready = bool(_qb_request("app/version").read())
+    except Exception as e:
+        log.error(f"qBittorrent not reachable: {e}")
+        _qb_ready = False
+    return _qb_ready
 
 
 def qb_torrents():
-    global _qb_cookie
-    if not _qb_cookie:
+    global _qb_cookie, _qb_ready
+    if not _qb_ready:
         if not qb_login():
             return []
-    req = urllib.request.Request(f"{QB_URL}/api/v2/torrents/info")
-    req.add_header("Cookie", _qb_cookie)
     try:
-        resp = urllib.request.urlopen(req, timeout=10)
-        return json.loads(resp.read())
+        return json.loads(_qb_request("torrents/info").read())
     except Exception:
         _qb_cookie = None
+        _qb_ready = False
         return []
 
 
 # ── Bot Command Handlers ────────────────────────────────────────────────────
 
-def handle_start(chat_id):
-    tg_send(chat_id, (
+def help_text():
+    """The /start and /help message. Kept separate so it can be rendered without
+    sending it (docker exec ... python3 -c 'import bot; print(bot.help_text())')."""
+    services = "\n".join(f"{name}: {service_url(node, path)}" for name, node, path in SERVICES)
+    return (
         "🎬 <b>Media Stack Bot</b>\n\n"
-        "Commands:\n"
+        "<b>Commands</b>\n"
         "/movie &lt;title&gt; — search and add a movie\n"
         "/show &lt;title&gt; — search and add a TV show\n"
         "/season &lt;title&gt; — download more seasons\n"
         "/downloads — show active downloads\n"
-        "/help — show this message"
-    ))
+        "/help — show this message\n\n"
+        "<b>Services</b> — Tailscale only, no login\n"
+        f"{services}"
+    )
+
+
+def handle_start(chat_id):
+    tg_send(chat_id, help_text())
 
 
 def get_poster_url(result):
@@ -729,9 +786,19 @@ def register_commands():
             {"command": "help", "description": "Show available commands"},
         ]
     })
-    api_request(f"https://api.telegram.org/bot{BOT_TOKEN}/setMyDescription", {
-        "description": "Media download bot. Search for movies and TV shows to add to your library."
-    })
+    # Telegram caps these at 512 and 120 characters; it rejects the whole call
+    # if either runs over, so keep the service list terse.
+    description = (
+        "Media download bot. Search for movies and TV shows to add to your library.\n\n"
+        "Services (Tailscale, no login):\n"
+        + "\n".join(f"{name}: {service_url(node, path)}" for name, node, path in SERVICES)
+    )
+    if len(description) > 512:
+        log.error(f"Bot description is {len(description)} chars (max 512), skipping")
+    else:
+        api_request(f"https://api.telegram.org/bot{BOT_TOKEN}/setMyDescription", {
+            "description": description
+        })
     api_request(f"https://api.telegram.org/bot{BOT_TOKEN}/setMyShortDescription", {
         "short_description": "Search, download, and stream movies & TV shows"
     })
