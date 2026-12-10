@@ -4,7 +4,7 @@ Download monitor — polls qBittorrent, sends Telegram notifications.
 Milestones: download started, 5% (ready to stream), 10 min still going, complete.
 """
 
-import os, time, json, urllib.request, urllib.parse, logging
+import os, re, html, time, json, urllib.request, urllib.parse, logging
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("monitor")
@@ -20,22 +20,42 @@ TAILSCALE_HOST = os.environ.get("TAILSCALE_HOST", "synas.taileb2294.ts.net")
 TAILNET = TAILSCALE_HOST.split(".", 1)[1] if "." in TAILSCALE_HOST else TAILSCALE_HOST
 PLEX_URL = os.environ.get("PLEX_URL", "http://plex:32400")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
+# Optional: mirror alerts to a webhook (both must be set)
+ALERT_WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "")
+ALERT_WEBHOOK_SECRET = os.environ.get("ALERT_WEBHOOK_SECRET", "")
 
 # Track per torrent: milestones sent + first-seen timestamp
 torrents_state = {}  # hash -> {"milestones": set(), "first_seen": float}
 
 
-def send_telegram(text):
-    if not BOT_TOKEN or not CHAT_ID:
+def send_telegram(text, webhook=True):
+    if BOT_TOKEN and CHAT_ID:
+        data = json.dumps({"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            data=data, headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=10)
+        except Exception as e:
+            log.error(f"Telegram send failed: {e}")
+    if webhook:
+        send_webhook(text)
+
+
+def send_webhook(text):
+    """POST the alert as plain text to ALERT_WEBHOOK_URL. Never raises."""
+    if not ALERT_WEBHOOK_URL or not ALERT_WEBHOOK_SECRET:
         return
-    data = json.dumps({"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        data=data, headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req, timeout=10)
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        req = urllib.request.Request(
+            ALERT_WEBHOOK_URL,
+            data=json.dumps({"text": plain, "source": "mediastack"}).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {ALERT_WEBHOOK_SECRET}"})
+        urllib.request.urlopen(req, timeout=5)
     except Exception as e:
-        log.error(f"Telegram send failed: {e}")
+        log.error(f"Alert webhook failed: {e}")
 
 
 def plex_scan():
@@ -261,7 +281,8 @@ def check_milestones():
                 f"🎬 {name}\n"
                 f"{progress_bar(pct)} {pct:.0f}%\n"
                 f"⬇️ {speed} · ⏱ {eta}\n\n"
-                f"The movie should now be playable on Plex.")
+                f"The movie should now be playable on Plex.",
+                webhook=False)
             log.info(f"Notified: 5% — {name}")
             plex_scan()
 
