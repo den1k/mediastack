@@ -381,6 +381,9 @@ services:
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
       - BOT_API_TOKEN=${BOT_API_TOKEN:-}
       - BOT_API_PORT=8787
+      # Optional: mirror alerts (except 5% progress) to a webhook
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - ALERT_WEBHOOK_SECRET=${ALERT_WEBHOOK_SECRET:-}
       - POLL_INTERVAL=15
       - TZ=${TZ}
     ports:

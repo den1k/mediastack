@@ -536,6 +536,27 @@ The recommended flow is that the **bot** has its **own** TMDB API key, kept on t
 
 Id lookups skip the slow catalogue search, so they stay fast even when a name search would time out.
 
+### Alert webhook (optional)
+
+The monitor can push its alerts to the bot as well as Telegram. Set both in `.env`:
+
+| Variable | Description |
+|----------|-------------|
+| `ALERT_WEBHOOK_URL` | Endpoint the monitor POSTs alerts to, e.g. `https://<your-bot-host>/alerts` |
+| `ALERT_WEBHOOK_SECRET` | Shared secret sent as `Authorization: Bearer <ALERT_WEBHOOK_SECRET>`. Never commit. Generate with `openssl rand -hex 32` |
+
+Then `docker compose up -d --force-recreate monitor`. Each alert is sent as:
+
+```
+POST $ALERT_WEBHOOK_URL
+Authorization: Bearer <ALERT_WEBHOOK_SECRET>
+Content-Type: application/json
+
+{"text": "✅ Download complete\n\n🎬 <name>\n💾 <size>\n\nAvailable on Plex now.", "source": "mediastack"}
+```
+
+`text` is the Telegram message with HTML tags stripped. Sent for download started, 10-minute still-downloading, download complete, fake release blocked, and service down / back online; **not** for the 5% "ready to stream" update. If either variable is empty nothing is sent. Webhook errors (5 s timeout) are logged and never affect Telegram.
+
 ### Tests
 
 ```bash
